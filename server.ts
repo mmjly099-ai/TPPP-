@@ -25,7 +25,10 @@ const revokedTokens = new Set<string>();
 const loginRateLimiter = new Map<string, { count: number; resetAt: number }>();
 
 function verifyAccessPassword(rawPassword: string): { ok: boolean; normalized: string } {
-  const normalized = String(rawPassword || '').trim().toLowerCase();
+  const normalized = String(rawPassword || '')
+    .replace(/[\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '')
+    .trim()
+    .toLowerCase();
   if (!normalized || normalized.length > 128) {
     return { ok: false, normalized: '' };
   }
@@ -113,6 +116,7 @@ function requireServerAuth(req: express.Request, res: express.Response, next: ex
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   const PORT = 3000;
   const HOST = '0.0.0.0';
 

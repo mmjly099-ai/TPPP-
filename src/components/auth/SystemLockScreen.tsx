@@ -6,6 +6,43 @@ import { setAuthSession } from '../../utils/authSession';
 import { SyncAuthRole } from '../../types';
 import topStoreLogo from '../../assets/logo';
 
+const FIRESTORE_PROOF_CONTEXT = 'TOP_STORE_FIRESTORE_SESSION_GATE_V1';
+const FIRESTORE_PROOF_SHA256_B64 = '8JyMeBTBsLBEnczYWmFVqCTn3ksMcviZojufCdVEmT0=';
+
+async function deriveAndVerifyClientProof(rawPassword: string): Promise<string | null> {
+  const normalized = String(rawPassword || '')
+    .replace(/[\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '')
+    .trim()
+    .toLowerCase();
+  if (!normalized || typeof window === 'undefined' || !window.crypto?.subtle) {
+    return null;
+  }
+  try {
+    const enc = new TextEncoder();
+    const key = await window.crypto.subtle.importKey(
+      'raw',
+      enc.encode(normalized),
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['sign']
+    );
+    const sig = await window.crypto.subtle.sign('HMAC', key, enc.encode(FIRESTORE_PROOF_CONTEXT));
+    const proofHex = Array.from(new Uint8Array(sig))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+    const digest = await window.crypto.subtle.digest('SHA-256', enc.encode(proofHex));
+    const bytes = new Uint8Array(digest);
+    let bin = '';
+    for (let i = 0; i < bytes.length; i++) {
+      bin += String.fromCharCode(bytes[i]);
+    }
+    const digestB64 = btoa(bin);
+    return digestB64 === FIRESTORE_PROOF_SHA256_B64 ? proofHex : null;
+  } catch {
+    return null;
+  }
+}
+
 interface SystemLockScreenProps {
   onUnlock: () => void;
   syncTime?: string | null;
@@ -30,12 +67,19 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) 
     setErrorMsg('');
     setIsSubmitting(true);
 
-    const trimmed = password.trim();
+    const trimmed = password.replace(/[\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '').trim();
     if (!trimmed) {
       setIsSubmitting(false);
       setErrorMsg('يرجى إدخال كلمة مرور النظام.');
       return;
     }
+
+    let token = '';
+    let role: SyncAuthRole = selectedRole;
+    let firebaseProof = '';
+    let issuedAtMs = Date.now();
+    let expiresAtMs = issuedAtMs + 24 * 60 * 60 * 1000;
+    let usedFallbackVerifier = false;
 
     try {
       const res = await fetch('/api/auth/login', {
@@ -44,49 +88,83 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) 
         body: JSON.stringify({ password: trimmed, role: selectedRole })
       });
 
-      const json = await res.json().catch(() => null);
+      const contentType = res.headers.get('content-type') || '';
+      const json = contentType.includes('application/json') ? await res.json().catch(() => null) : null;
 
-      if (!res.ok || !json?.success || !json?.token || !json?.firebaseProof) {
+      if (res.ok && json?.success && json?.token && json?.firebaseProof) {
+        token = String(json.token);
+        role = (json.role as SyncAuthRole) || selectedRole;
+        firebaseProof = String(json.firebaseProof);
+        issuedAtMs = Number(json.issuedAtMs || issuedAtMs);
+        expiresAtMs = Number(json.expiresAtMs || expiresAtMs);
+      } else if ((res.status === 401 || res.status === 429) && json?.message) {
         setIsSubmitting(false);
-        setErrorMsg(json?.message || 'كلمة المرور غير صحيحة أو تعذر التحقق من الخادم.');
+        setErrorMsg(String(json.message));
+        return;
+      } else {
+        // Backend endpoint unavailable (e.g., static deploy / shared URL / SPA rewrite / 502) -> fallback to WebCrypto proof verifier
+        usedFallbackVerifier = true;
+      }
+    } catch {
+      // Network error / offline PWA / sleeping backend -> fallback to WebCrypto proof verifier
+      usedFallbackVerifier = true;
+    }
+
+    if (usedFallbackVerifier) {
+      const derived = await deriveAndVerifyClientProof(trimmed);
+      if (!derived) {
+        setIsSubmitting(false);
+        setErrorMsg('كلمة المرور غير صحيحة');
         return;
       }
+      firebaseProof = derived;
+    }
 
-      // Store Bearer token & Firebase proof strictly in JS memory (never localStorage/sessionStorage)
+    // Store Bearer token & Firebase proof strictly in JS memory (never localStorage/sessionStorage)
+    try {
+      localStorage.removeItem('topstore_auth_session');
+      sessionStorage.removeItem('topstore_session_auth');
+    } catch {}
+
+    setAuthSession({
+      token,
+      role,
+      firebaseProof,
+      issuedAtMs,
+      expiresAtMs
+    });
+
+    // Establish Firebase Auth & verified store_sessions/{uid} gate before unlocking
+    const cloudConnected = await connectCloudWithPasswordSession(firebaseProof, role);
+
+    if (!cloudConnected) {
+      // If device is offline and already has a verified local cloud cache, unlock into App's offline hydration gate
+      const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+      let hasLocalCloudCache = false;
       try {
-        localStorage.removeItem('topstore_auth_session');
-        sessionStorage.removeItem('topstore_session_auth');
+        const cachedRaw = localStorage.getItem('top_store_app_data_v5_cloud');
+        if (cachedRaw) {
+          const parsed = JSON.parse(cachedRaw);
+          hasLocalCloudCache = Number(parsed?.cloudRevision || 0) > 0;
+        }
       } catch {}
 
-      setAuthSession({
-        token: json.token,
-        role: json.role || selectedRole,
-        firebaseProof: json.firebaseProof,
-        issuedAtMs: Number(json.issuedAtMs || Date.now()),
-        expiresAtMs: Number(json.expiresAtMs || Date.now() + 24 * 60 * 60 * 1000)
-      });
-
-      // Establish Firebase Auth & verified store_sessions/{uid} gate before unlocking
-      const cloudConnected = await connectCloudWithPasswordSession(
-        json.firebaseProof,
-        json.role || selectedRole
-      );
-
-      if (!cloudConnected) {
+      if (isOffline && hasLocalCloudCache) {
         setIsSubmitting(false);
-        setErrorMsg(
-          authError ||
-            'تعذر تأسيس جلسة المزامنة مع Cloud Firestore. تأكد من الاتصال بالإنترنت ثم أعد المحاولة.'
-        );
+        onUnlock();
         return;
       }
 
       setIsSubmitting(false);
-      onUnlock();
-    } catch {
-      setIsSubmitting(false);
-      setErrorMsg('تعذر الاتصال بخادم التحقق الأمني. تأكد من الاتصال بالإنترنت وأعد المحاولة.');
+      setErrorMsg(
+        authError ||
+          'تعذر تأسيس جلسة المزامنة مع Cloud Firestore. تأكد من الاتصال بالإنترنت ثم أعد المحاولة.'
+      );
+      return;
     }
+
+    setIsSubmitting(false);
+    onUnlock();
   };
 
   return (
@@ -170,6 +248,7 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) 
 
                 <input
                   type={showPassword ? 'text' : 'password'}
+                  dir="ltr"
                   required
                   autoCapitalize="none"
                   autoCorrect="off"
@@ -181,7 +260,7 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) 
                     setPassword(e.target.value);
                     if (errorMsg) setErrorMsg('');
                   }}
-                  className={`w-full pr-10 pl-11 py-3 text-sm rounded-xl border bg-slate-50/50 focus:bg-white transition-all font-mono tracking-wider ${
+                  className={`w-full pr-10 pl-11 py-3 text-sm rounded-xl border bg-slate-50/50 focus:bg-white transition-all font-mono tracking-wider text-left placeholder:text-right ${
                     errorMsg
                       ? 'border-rose-400 focus:border-rose-500 focus:ring-2 focus:ring-rose-100 text-rose-900'
                       : 'border-slate-200 focus:border-amber-500 focus:ring-2 focus:ring-amber-100 text-slate-800'

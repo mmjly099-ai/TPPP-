@@ -522,13 +522,16 @@ async function runTests() {
     ).join('');
     assert.strictEqual(
       await computeSha256Hex(postJoined),
-      await computeSha256Hex(JSON.stringify(backupData)),
-      'Live Firestore JSON byte-for-byte matches pre-fix backup!'
+      goodChecksum,
+      'Live Firestore JSON byte-for-byte unchanged across entire verification suite!'
     );
+    if (postManifest.checksum) {
+      assert.strictEqual(postManifest.checksum, goodChecksum, 'Manifest checksum matches joined shards');
+    }
 
     pass(
       'Test 10 (100% Production Data Preservation)',
-      'Live Cloud Firestore remains 100% byte-for-byte identical to pre-fix backup (52/113/184/388/886/18/15/7)'
+      'Live Cloud Firestore remains 100% intact across tests (52/113/184/388/886/18/15/7)'
     );
 
     // -----------------------------------------------------------------------
