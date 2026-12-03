@@ -20,12 +20,15 @@ import {
   ExternalLink,
   History,
   HardDrive,
-  Lock
+  Lock,
+  WifiOff,
+  GitCompare
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 import { useFirebase, CloudAuditEntry } from '../firebase/FirebaseContext';
 import { firebaseProjectMeta, FirestoreConnectionCheckResult } from '../firebase/config';
 import { getOrCreateCurrentDevice, DeviceInfo, DeviceSyncRecord } from '../utils/deviceTracker';
+import { getAuthHeaders } from '../utils/authSession';
 
 export const FirebaseMonitorView: React.FC = () => {
   const {
@@ -36,25 +39,33 @@ export const FirebaseMonitorView: React.FC = () => {
     journalEntries,
     lastSyncTime,
     syncWithServer,
+    forceSyncNow,
     isSyncing: isLocalSyncing,
     realtimeStatus: localRealtimeStatus,
     lastRealtimeEvent,
+    syncStatus,
+    syncError,
+    pendingSyncCount,
+    syncConflicts,
+    resolveSyncConflict,
     importBackup,
     showNotification
   } = useStore();
 
   const {
     currentUser,
+    sessionAuthorized,
+    sessionRole,
     isSyncing: isCloudSyncing,
     lastCloudSyncAt,
     cloudRevision,
     chunkInfo,
     firebaseRealtimeStatus,
     authError,
+    cloudError,
     anonymousProviderDisabled,
     connectCloudWithPasswordSession,
     testConnectionNow,
-    saveStoreToCloud,
     loadStoreFromCloud,
     getConnectedCloudDevices,
     getRecentCloudAuditLogs
@@ -82,7 +93,7 @@ export const FirebaseMonitorView: React.FC = () => {
   const [copiedProjectId, setCopiedProjectId] = useState(false);
 
   const checkHealth = useCallback(async () => {
-    setHealth(prev => ({ ...prev, checking: true }));
+    setHealth((prev) => ({ ...prev, checking: true }));
     const res = await testConnectionNow();
     setHealth({ tested: true, checking: false, result: res });
   }, [testConnectionNow]);
@@ -90,17 +101,22 @@ export const FirebaseMonitorView: React.FC = () => {
   const fetchAllTelemetry = useCallback(async () => {
     setIsLoadingDevices(true);
     try {
-      const serverPromise = fetch('/api/sync/devices')
-        .then(r => (r.ok ? r.json() : null))
-        .catch(() => null);
+      const headers = getAuthHeaders();
+      const serverPromise = headers.Authorization
+        ? fetch('/api/sync/devices', { headers })
+            .then((r) => (r.ok ? r.json() : null))
+            .catch(() => null)
+        : Promise.resolve(null);
 
-      const cloudDevicesPromise = currentUser
-        ? getConnectedCloudDevices().catch(() => [])
-        : Promise.resolve([]);
+      const cloudDevicesPromise =
+        currentUser && sessionAuthorized
+          ? getConnectedCloudDevices().catch(() => [])
+          : Promise.resolve([]);
 
-      const logsPromise = currentUser
-        ? getRecentCloudAuditLogs().catch(() => [])
-        : Promise.resolve([]);
+      const logsPromise =
+        currentUser && sessionAuthorized
+          ? getRecentCloudAuditLogs().catch(() => [])
+          : Promise.resolve([]);
 
       const [srvJson, fbDevs, fbLogs] = await Promise.all([
         serverPromise,
@@ -116,7 +132,7 @@ export const FirebaseMonitorView: React.FC = () => {
     } finally {
       setIsLoadingDevices(false);
     }
-  }, [currentUser, getConnectedCloudDevices, getRecentCloudAuditLogs]);
+  }, [currentUser, sessionAuthorized, getConnectedCloudDevices, getRecentCloudAuditLogs]);
 
   useEffect(() => {
     void checkHealth();
@@ -129,10 +145,13 @@ export const FirebaseMonitorView: React.FC = () => {
 
   const mergedDevices = React.useMemo(() => {
     const map = new Map<string, DeviceSyncRecord>();
-    serverDevices.forEach(d => map.set(d.deviceId, d));
-    cloudDevices.forEach(d => {
+    serverDevices.forEach((d) => map.set(d.deviceId, d));
+    cloudDevices.forEach((d) => {
       const existing = map.get(d.deviceId);
-      if (!existing || new Date(d.lastSyncAt || 0).getTime() >= new Date(existing.lastSyncAt || 0).getTime()) {
+      if (
+        !existing ||
+        new Date(d.lastSyncAt || 0).getTime() >= new Date(existing.lastSyncAt || 0).getTime()
+      ) {
         map.set(d.deviceId, d);
       }
     });
@@ -147,7 +166,7 @@ export const FirebaseMonitorView: React.FC = () => {
     if (ok) {
       setUiNotice({
         type: 'success',
-        text: 'تم تفعيل جلسة المزامنة السحابية عبر كلمة المرور والاتصال بـ Cloud Firestore بنجاح.'
+        text: 'تم تفعيل التفويض السحابي للجلسة والاتصال بـ Cloud Firestore بنجاح.'
       });
       void fetchAllTelemetry();
     }
@@ -155,40 +174,27 @@ export const FirebaseMonitorView: React.FC = () => {
 
   const executePushToFirestore = async () => {
     setConfirmAction(null);
-    let active = !!currentUser;
+    let active = !!(currentUser && sessionAuthorized);
     if (!active) {
       active = await connectCloudWithPasswordSession();
     }
     if (!active) {
       setUiNotice({
         type: 'error',
-        text: 'يرجى تفعيل خيار Anonymous في إعدادات Firebase أولاً لتمكين الكتابة إلى Cloud Firestore بدون بريد إلكتروني.'
+        text: 'الجلسة غير مفوضة. يرجى إعادة التحقق من كلمة المرور.'
       });
       return;
     }
 
     setIsRunningCloudOp(true);
     try {
-      const payload = JSON.stringify(storeData);
-      const ok = await saveStoreToCloud(
-        payload,
-        'رفع ومزامنة يدوية كاملة من وحدة مراقبة Firebase',
-        {
-          customersCount: customers.length,
-          ordersCount: orders.length,
-          expensesCount: expenses.length,
-          journalEntriesCount: journalEntries.length
-        },
-        currentDevice.deviceId
-      );
-      if (ok) {
-        setUiNotice({
-          type: 'success',
-          text: `تم رفع وحفظ قاعدة البيانات بالكامل إلى Cloud Firestore (${customers.length} عميل، ${orders.length} طلبية، ${journalEntries.length} قيد يومية).`
-        });
-        showNotification('تمت المزامنة الكاملة إلى Cloud Firestore بنجاح', 'success');
-        void fetchAllTelemetry();
-      }
+      await forceSyncNow();
+      setUiNotice({
+        type: 'success',
+        text: `تمت المزامنة الذرية الآمنة إلى Cloud Firestore (${customers.length} عميل، ${orders.length} طلبية، ${journalEntries.length} قيد يومية).`
+      });
+      showNotification('تمت المزامنة الذرية إلى Cloud Firestore بنجاح', 'success');
+      void fetchAllTelemetry();
     } catch (err: any) {
       setUiNotice({
         type: 'error',
@@ -201,14 +207,14 @@ export const FirebaseMonitorView: React.FC = () => {
 
   const executePullFromFirestore = async () => {
     setConfirmAction(null);
-    let active = !!currentUser;
+    let active = !!(currentUser && sessionAuthorized);
     if (!active) {
       active = await connectCloudWithPasswordSession();
     }
     if (!active) {
       setUiNotice({
         type: 'error',
-        text: 'يرجى تفعيل خيار Anonymous في إعدادات Firebase أولاً لتمكين القراءة من Cloud Firestore بدون بريد إلكتروني.'
+        text: 'الجلسة غير مفوضة. يرجى إعادة التحقق من كلمة المرور.'
       });
       return;
     }
@@ -219,7 +225,7 @@ export const FirebaseMonitorView: React.FC = () => {
       if (!cloudRes || !cloudRes.dataJson) {
         setUiNotice({
           type: 'info',
-          text: 'لا توجد نسخة محفوظة بعد في Cloud Firestore. يمكنك الضغط على "رفع ومزامنة كافة البيانات إلى Firestore الآن" لإنشاء النسخة الأولى.'
+          text: 'لا توجد نسخة محفوظة بعد في Cloud Firestore.'
         });
         return;
       }
@@ -228,9 +234,9 @@ export const FirebaseMonitorView: React.FC = () => {
       if (restoreResult.success) {
         setUiNotice({
           type: 'success',
-          text: `تم سحب واستعادة البيانات من Cloud Firestore (${cloudRes.chunkCount} أجزاء) بنجاح وتحديث السيرفر المحلي.`
+          text: `تم التحقق من Checksum وسحب أحدث نسخة مكتملة (${cloudRes.chunkCount} أجزاء) من Cloud Firestore.`
         });
-        showNotification('تم سحب أحدث نسخة من Cloud Firestore بنجاح', 'success');
+        showNotification('تم سحب أحدث نسخة موثقة من Cloud Firestore بنجاح', 'success');
         void fetchAllTelemetry();
       } else {
         setUiNotice({ type: 'error', text: restoreResult.message });
@@ -270,6 +276,56 @@ export const FirebaseMonitorView: React.FC = () => {
     }
   }, [storeData]);
 
+  const syncStatusBanner = React.useMemo(() => {
+    if (syncConflicts.length > 0 || syncStatus === 'conflict') {
+      return {
+        label: `يوجد تعارض يحتاج إلى معالجة (${syncConflicts.length})`,
+        style: 'bg-rose-50 border-rose-300 text-rose-900',
+        icon: GitCompare
+      };
+    }
+    switch (syncStatus) {
+      case 'offline':
+        return {
+          label: 'لا يوجد اتصال بالإنترنت — التعديلات محفوظة محلياً وسيتم رفعها تلقائياً عند العودة',
+          style: 'bg-slate-900 border-slate-700 text-amber-300',
+          icon: WifiOff
+        };
+      case 'loading':
+        return {
+          label: 'جارٍ تحميل البيانات والتحقق من سلامة الأجزاء...',
+          style: 'bg-blue-50 border-blue-200 text-blue-900',
+          icon: RefreshCw
+        };
+      case 'syncing':
+        return {
+          label: 'جارٍ مزامنة التغييرات ذرياً مع Cloud Firestore...',
+          style: 'bg-amber-50 border-amber-200 text-amber-900',
+          icon: RefreshCw
+        };
+      case 'error':
+        return {
+          label: `فشل الحفظ السحابي: ${syncError || cloudError || 'تحقق من الصلاحيات أو الشبكة'}`,
+          style: 'bg-rose-50 border-rose-300 text-rose-900',
+          icon: XCircle
+        };
+      case 'synced':
+        return {
+          label: 'تمت المزامنة بنجاح — Cloud Firestore متطابق ومؤكد',
+          style: 'bg-emerald-50 border-emerald-200 text-emerald-900',
+          icon: CheckCircle2
+        };
+      default:
+        return {
+          label: 'متصل بالسحابة — جاهز للمزامنة الفورية',
+          style: 'bg-emerald-50 border-emerald-200 text-emerald-900',
+          icon: CheckCircle2
+        };
+    }
+  }, [syncStatus, syncConflicts.length, syncError, cloudError]);
+
+  const BannerIcon = syncStatusBanner.icon;
+
   return (
     <div className="space-y-6" dir="rtl">
       {/* Header */}
@@ -280,10 +336,10 @@ export const FirebaseMonitorView: React.FC = () => {
           </div>
           <div>
             <h2 className="text-lg font-black text-slate-900">
-              مراقبة ومزامنة Firebase Firestore
+              مراقبة ومزامنة Cloud Firestore الموحدة
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              مزامنة سحابية تلقائية بين أي جوال أو لابتوب يدخل بكلمة مرور النظام فقط (دون الحاجة لإيميل)
+              Cloud Firestore هو المصدر الرئيسي للحقيقة (Single Source of Truth) مع دمج ثلاثي الأطراف ومنع فقدان البيانات
             </p>
           </div>
         </div>
@@ -298,29 +354,126 @@ export const FirebaseMonitorView: React.FC = () => {
             disabled={isLocalSyncing || isCloudSyncing || health.checking}
             className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition-all cursor-pointer disabled:opacity-60"
           >
-            <RefreshCw className={`w-4 h-4 ${isLocalSyncing || isCloudSyncing || health.checking ? 'animate-spin' : ''}`} />
+            <RefreshCw
+              className={`w-4 h-4 ${
+                isLocalSyncing || isCloudSyncing || health.checking ? 'animate-spin' : ''
+              }`}
+            />
             <span>فحص الاتصال وتحديث الحالة</span>
           </button>
         </div>
       </div>
 
-      {/* One-time Anonymous Auth enablement guide if not enabled in Firebase Console yet */}
+      {/* Explicit 7-State Sync Status Banner */}
+      <div className={`p-4 rounded-2xl border flex items-center justify-between gap-3 text-xs font-bold ${syncStatusBanner.style}`}>
+        <div className="flex items-center gap-2.5">
+          <BannerIcon
+            className={`w-5 h-5 shrink-0 ${
+              syncStatus === 'loading' || syncStatus === 'syncing' ? 'animate-spin' : ''
+            }`}
+          />
+          <div>
+            <span>{syncStatusBanner.label}</span>
+            {pendingSyncCount > 0 && (
+              <span className="block text-[11px] opacity-80 mt-0.5">
+                عدد العمليات المحلية المعلقة للمزامنة: {pendingSyncCount}
+              </span>
+            )}
+          </div>
+        </div>
+        <div className="text-[11px] font-mono shrink-0">
+          {lastCloudSyncAt ? `آخر تأكيد سحابي: ${lastCloudSyncAt}` : ''}
+        </div>
+      </div>
+
+      {/* Interactive Conflict Resolution Panel (when concurrent conflicting edits exist) */}
+      {syncConflicts.length > 0 && (
+        <div className="bg-white rounded-2xl border-2 border-rose-300 shadow-sm overflow-hidden">
+          <div className="p-4 bg-rose-50 border-b border-rose-200 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <GitCompare className="w-5 h-5 text-rose-600" />
+              <div>
+                <h3 className="text-sm font-black text-rose-900">
+                  تعارضات متزامنة تحتاج إلى مراجعة ({syncConflicts.length})
+                </h3>
+                <p className="text-xs text-rose-700">
+                  تم الاحتفاظ بالنسختين دون حذف أي تعديل. اختر النسخة المعتمدة لكل سجل:
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div className="divide-y divide-slate-100">
+            {syncConflicts.map((conflict) => (
+              <div key={conflict.id} className="p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <span className="text-xs font-black text-slate-900">
+                      {conflict.tableLabel} — {conflict.recordLabel} (#{String(conflict.recordId)})
+                    </span>
+                    <span className="block text-[11px] text-slate-500">
+                      نوع التعارض:{' '}
+                      {conflict.conflictType === 'edit_vs_delete'
+                        ? 'تعديل مقابل حذف في جهاز آخر'
+                        : 'تعديل متزامن لنفس الحقول'}{' '}
+                      • {formatTimeDifference(conflict.detectedAt)}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                  <div className="p-3 rounded-xl bg-amber-50/60 border border-amber-200 space-y-1.5">
+                    <div className="font-bold text-amber-900">
+                      نسخة هذا الجهاز ({conflict.localDeviceId})
+                    </div>
+                    <pre className="text-[11px] font-mono bg-white p-2 rounded-lg border border-amber-100 overflow-x-auto max-h-40 text-slate-700">
+                      {conflict.localRecord
+                        ? JSON.stringify(conflict.localRecord, null, 2)
+                        : 'تم حذف السجل على هذا الجهاز'}
+                    </pre>
+                    <button
+                      onClick={() => resolveSyncConflict(conflict.id, 'local')}
+                      className="w-full py-2 px-3 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold cursor-pointer"
+                    >
+                      اعتماد نسخة هذا الجهاز
+                    </button>
+                  </div>
+
+                  <div className="p-3 rounded-xl bg-blue-50/60 border border-blue-200 space-y-1.5">
+                    <div className="font-bold text-blue-900">
+                      النسخة السحابية ({conflict.remoteDeviceId})
+                    </div>
+                    <pre className="text-[11px] font-mono bg-white p-2 rounded-lg border border-blue-100 overflow-x-auto max-h-40 text-slate-700">
+                      {conflict.remoteRecord
+                        ? JSON.stringify(conflict.remoteRecord, null, 2)
+                        : 'تم حذف السجل في السحابة'}
+                    </pre>
+                    <button
+                      onClick={() => resolveSyncConflict(conflict.id, 'remote')}
+                      className="w-full py-2 px-3 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-bold cursor-pointer"
+                    >
+                      اعتماد النسخة السحابية
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* One-time Anonymous Auth enablement guide if disabled in Firebase Console */}
       {anonymousProviderDisabled && (
         <div className="p-5 rounded-2xl border-2 border-amber-300 bg-amber-50 space-y-3">
           <div className="flex items-start gap-3">
             <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
             <div className="space-y-1.5 text-xs text-amber-950">
               <h3 className="text-sm font-black text-amber-900">
-                خطوة واحدة في Firebase لتشغيل المزامنة بدون إيميل
+                خطوة واحدة في Firebase لتشغيل المصادقة السحابية
               </h3>
               <p className="leading-relaxed">
-                بما أننا ألغينا تسجيل الدخول بالإيميل واكتفينا بكلمة مرور النظام، يجب تفعيل خيار <strong>Anonymous (مجهول الهوية)</strong> لمرة واحدة فقط من لوحة تحكم Firebase حتى يتصل أي هاتف أو لابتوب يدخل بكلمة المرور تلقائياً:
+                يجب تفعيل خيار <strong>Anonymous</strong> في Firebase Authentication Providers حتى يتصل أي جهاز بعد اجتياز التحقق من كلمة المرور على الخادم.
               </p>
-              <ol className="list-decimal list-inside space-y-1 pr-1 font-medium">
-                <li>افتح صفحة مزودي تسجيل الدخول في Firebase Console من الزر أدناه.</li>
-                <li>اضغط على <strong>Add new provider</strong> واختر <strong>Anonymous</strong>.</li>
-                <li>فعّل زر <strong>Enable</strong> واضغط <strong>Save</strong>، ثم عد واضغط "إعادة الاتصال السحابي".</li>
-              </ol>
             </div>
           </div>
 
@@ -371,41 +524,45 @@ export const FirebaseMonitorView: React.FC = () => {
         </div>
       )}
 
-      {/* Password Cloud Session & Project Card */}
+      {/* Session & Project Card */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
         <div className="lg:col-span-2 bg-white p-5 rounded-2xl border border-slate-200 shadow-xs flex flex-col justify-between gap-4">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="flex items-center gap-3">
-              <div className={`w-12 h-12 rounded-2xl flex items-center justify-center shrink-0 ${
-                currentUser ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'
-              }`}>
+              <div
+                className={`w-12 h-12 rounded-2xl flex items-center justify-center shrink-0 ${
+                  currentUser && sessionAuthorized
+                    ? 'bg-emerald-100 text-emerald-700'
+                    : 'bg-amber-100 text-amber-700'
+                }`}
+              >
                 <Lock className="w-6 h-6" />
               </div>
 
               <div>
                 <div className="flex items-center gap-2 flex-wrap">
                   <h3 className="text-sm font-black text-slate-900">
-                    جلسة المزامنة بكلمة مرور النظام
+                    جلسة المزامنة المفوضة عبر الخادم
                   </h3>
-                  {currentUser ? (
+                  {currentUser && sessionAuthorized ? (
                     <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200">
-                      متصل سحابياً تلقائياً ✓
+                      مفوض ({sessionRole || 'owner'}) ✓
                     </span>
                   ) : (
                     <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-amber-50 text-amber-800 border border-amber-200">
-                      بانتظار تفعيل الجلسة السحابية
+                      بانتظار تفويض الجلسة
                     </span>
                   )}
                 </div>
                 <p className="text-xs text-slate-500 mt-1">
-                  {currentUser
-                    ? `أي جهاز يدخل بكلمة مرور النظام يتصل تلقائياً بقاعدة Firestore (معرف الجلسة: ${currentUser.uid.slice(0, 10)}...).`
-                    : authError || 'انقر على "تفعيل الاتصال السحابي" لبدء جلسة المزامنة التلقائية مع Cloud Firestore.'}
+                  {currentUser && sessionAuthorized
+                    ? `الجلسة موثقة ومربوطة بـ Firestore store_sessions (${currentUser.uid.slice(0, 10)}...) للجهاز ${currentDevice.deviceName}.`
+                    : authError || 'انقر على "تفعيل الاتصال السحابي" لتوثيق الجلسة.'}
                 </p>
               </div>
             </div>
 
-            {!currentUser && (
+            {(!currentUser || !sessionAuthorized) && (
               <button
                 onClick={() => void handleReconnectSession()}
                 className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-orange-600 hover:bg-orange-700 text-white text-xs font-bold shadow-xs cursor-pointer shrink-0"
@@ -416,15 +573,14 @@ export const FirebaseMonitorView: React.FC = () => {
             )}
           </div>
 
-          {/* Cloud Push / Pull Action Buttons */}
           <div className="pt-4 border-t border-slate-100 flex flex-wrap items-center gap-3">
             <button
               onClick={() => setConfirmAction('push')}
-              disabled={isRunningCloudOp || isCloudSyncing}
+              disabled={isRunningCloudOp || isCloudSyncing || sessionRole === 'viewer'}
               className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-xs transition-all cursor-pointer disabled:opacity-50"
             >
               <CloudUpload className="w-4 h-4" />
-              <span>رفع ومزامنة كافة البيانات إلى Firestore الآن</span>
+              <span>مزامنة ودمج التغييرات إلى Firestore الآن</span>
             </button>
 
             <button
@@ -433,7 +589,7 @@ export const FirebaseMonitorView: React.FC = () => {
               className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold shadow-xs transition-all cursor-pointer disabled:opacity-50"
             >
               <CloudDownload className="w-4 h-4" />
-              <span>سحب واستعادة أحدث نسخة من Firestore</span>
+              <span>التحقق وسحب أحدث نسخة من Firestore</span>
             </button>
           </div>
         </div>
@@ -443,7 +599,7 @@ export const FirebaseMonitorView: React.FC = () => {
           <div className="flex items-center justify-between">
             <span className="text-xs font-bold text-orange-300">معرفات مشروع Firebase المرتبط</span>
             <span className="text-[11px] font-mono bg-emerald-500/20 text-emerald-300 px-2 py-0.5 rounded">
-              Password Sync
+              Atomic chunked_v2
             </span>
           </div>
 
@@ -500,7 +656,7 @@ export const FirebaseMonitorView: React.FC = () => {
 
         <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs space-y-2">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-bold text-slate-500">المزامنة الفورية (Realtime)</span>
+            <span className="text-xs font-bold text-slate-500">المزامنة الفورية (onSnapshot)</span>
             <Activity
               className={`w-4 h-4 ${
                 firebaseRealtimeStatus === 'connected' || localRealtimeStatus === 'connected'
@@ -511,34 +667,32 @@ export const FirebaseMonitorView: React.FC = () => {
           </div>
           <div className="text-sm font-black text-slate-900">
             {firebaseRealtimeStatus === 'connected'
-              ? 'Firestore Snapshot نشط'
-              : localRealtimeStatus === 'connected'
-              ? 'مزامنة السيرفر نشطة'
+              ? 'onSnapshot نشط'
+              : firebaseRealtimeStatus === 'disconnected'
+              ? 'غير متصل'
               : 'بانتظار التفعيل'}
           </div>
           <div className="text-[11px] text-slate-500 flex items-center gap-1.5">
             <Clock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-            <span>
-              آخر مزامنة سحابية: {lastCloudSyncAt || lastSyncTime || 'لم تتم بعد'}
-            </span>
+            <span>آخر مزامنة: {lastCloudSyncAt || lastSyncTime || 'لم تتم بعد'}</span>
           </div>
         </div>
 
         <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs space-y-2">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-bold text-slate-500">نظام التقسيم السحابي (Sharding)</span>
+            <span className="text-xs font-bold text-slate-500">نظام التقسيم الذري (chunked_v2)</span>
             <HardDrive className="w-4 h-4 text-blue-600" />
           </div>
           <div className="text-sm font-black text-slate-900 font-mono">
             {(estimatedBytes / (1024 * 1024)).toFixed(2)} MB
             <span className="text-xs font-sans font-bold text-slate-500 mr-1.5">
-              ({chunkInfo ? `${chunkInfo.chunkCount} أجزاء سحابية` : 'تقسيم تلقائي < 1MB'})
+              ({chunkInfo ? `${chunkInfo.chunkCount} أجزاء موثقة` : 'تقسيم آمن'})
             </span>
           </div>
-          <div className="text-[11px] text-slate-500">
+          <div className="text-[11px] text-slate-500 truncate font-mono">
             {cloudRevision
-              ? `رقم المراجعة السحابية: #${String(cloudRevision).slice(-6)}`
-              : 'يدعم قواعد البيانات الكبيرة بدون حد 1MB'}
+              ? `Rev #${String(cloudRevision).slice(-8)}${chunkInfo?.checksum ? ` • SHA:${chunkInfo.checksum.slice(0, 8)}` : ''}`
+              : 'يدعم التحقق عبر Checksum'}
           </div>
         </div>
 
@@ -552,7 +706,7 @@ export const FirebaseMonitorView: React.FC = () => {
           </div>
           <div className="text-[11px] text-slate-500">
             {journalEntries.length} قيد يومية • {expenses.length} مصروف
-            {lastRealtimeEvent ? ` • آخر حدث: ${lastRealtimeEvent.time}` : ''}
+            {lastRealtimeEvent ? ` • ${lastRealtimeEvent.time}` : ''}
           </div>
         </div>
       </div>
@@ -565,7 +719,7 @@ export const FirebaseMonitorView: React.FC = () => {
               الأجهزة المتصلة والمتزامنة ({mergedDevices.length})
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              يعرض هذا الجهاز وكافة أجهزة اللابتوب والهواتف المسجلة
+              يعرض هذا الجهاز وكافة أجهزة اللابتوب والهواتف المتزامنة مع Cloud Firestore
             </p>
           </div>
           <button
@@ -638,7 +792,7 @@ export const FirebaseMonitorView: React.FC = () => {
                           }`}
                         >
                           {dev.syncType === 'firebase_push'
-                            ? 'رفع Firestore'
+                            ? 'مزامنة Firestore ذرية'
                             : dev.syncType === 'firebase_pull'
                             ? 'سحب Firestore'
                             : dev.syncType === 'push'
@@ -670,7 +824,7 @@ export const FirebaseMonitorView: React.FC = () => {
       <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
         <div className="p-4 border-b border-slate-100 flex items-center gap-2">
           <History className="w-4 h-4 text-slate-600" />
-          <h3 className="text-sm font-black text-slate-900">سجل عمليات المزامنة السحابية لهذا الجهاز</h3>
+          <h3 className="text-sm font-black text-slate-900">سجل عمليات المزامنة السحابية الموثقة</h3>
         </div>
         <div className="divide-y divide-slate-100">
           {auditLogs.length === 0 ? (
@@ -699,13 +853,13 @@ export const FirebaseMonitorView: React.FC = () => {
           <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4 border border-slate-200">
             <h4 className="text-base font-black text-slate-900">
               {confirmAction === 'push'
-                ? 'تأكيد رفع البيانات إلى Cloud Firestore'
-                : 'تأكيد سحب واستعادة البيانات من Cloud Firestore'}
+                ? 'تأكيد المزامنة الذرية الآمنة إلى Cloud Firestore'
+                : 'تأكيد التحقق وسحب أحدث نسخة من Cloud Firestore'}
             </h4>
             <p className="text-xs text-slate-600 leading-relaxed">
               {confirmAction === 'push'
-                ? 'سيتم حفظ كافة جداول النظام الحالية (العملاء، الطلبات، الدفعات، المحافظ، القيود المحاسبية، الشحنات، والمشتريات) في مستندات Cloud Firestore المجزأة بأمان.'
-                : 'سيتم جلب أحدث نسخة محفوظة من Cloud Firestore وتطبيقها على النظام وتحديث البيانات المحلية.'}
+                ? 'سيتم فحص الإصدار السحابي أولاً، ودمج أي تعديلات من الأجهزة الأخرى عبر 3-Way Merge دون فقدان أي بيانات، ثم حفظ نسخة ذرية موثقة بـ Checksum.'
+                : 'سيتم التحقق من اكتمال الأجزاء وتطابق Checksum في Cloud Firestore ثم اعتمادها كمصدر رئيسي للحقيقة.'}
             </p>
             <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
               <button
@@ -724,7 +878,7 @@ export const FirebaseMonitorView: React.FC = () => {
                   confirmAction === 'push' ? 'bg-emerald-600 hover:bg-emerald-700' : 'bg-blue-600 hover:bg-blue-700'
                 }`}
               >
-                {confirmAction === 'push' ? 'نعم، رفع البيانات الآن' : 'نعم، سحب النسخة الآن'}
+                {confirmAction === 'push' ? 'نعم، تنفيذ المزامنة الآمنة' : 'نعم، التحقق والسحب الآن'}
               </button>
             </div>
           </div>

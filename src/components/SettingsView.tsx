@@ -363,14 +363,14 @@ export const SettingsView: React.FC = () => {
           <button
             type="button"
             onClick={() => {
-              if (confirm('هل أنت متأكد من رغبتك في استعادة وتثبيت كافة بيانات النظام والمحاسبة بالكامل (43 عميل، 49 طلبية، 139 مصروف، 318 قيد يومية)؟')) {
+              if (confirm('هل أنت متأكد من رغبتك في استعادة واعتماد أحدث نسخة من قاعدة البيانات السحابية Cloud Firestore بالكامل؟')) {
                 restoreCompleteInitialData();
               }
             }}
             className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-900 text-xs font-bold transition-colors cursor-pointer mr-auto shadow-xs"
           >
             <RotateCcw className="w-4 h-4" />
-            <span>استعادة وتثبيت بيانات النظام الشاملة</span>
+            <span>استعادة وتحديث البيانات من Cloud Firestore</span>
           </button>
         </div>
       </div>

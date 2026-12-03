@@ -2,11 +2,114 @@ import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import fs from 'fs';
 import path from 'path';
+import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type } from '@google/genai';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+// Server-side salted scrypt verifier (zero plaintext password stored in source code)
+const PASSWORD_SALT = 'topstore_v2_salt_2026';
+const DEFAULT_PASSWORD_SCRYPT_HEX =
+  '1bb5911356d24e5e57b8cfac651bd828f0e163a16936b80d49a89aee832300d73ec4d7286b939c089a4c22a78917cdfb7ad41d84b00e6b6216ff92abc94c6803';
+const FIRESTORE_PROOF_CONTEXT = 'TOP_STORE_FIRESTORE_SESSION_GATE_V1';
+const VALID_ROLES = new Set(['owner', 'manager', 'accountant', 'cashier', 'viewer']);
+
+// Ephemeral HMAC signing key if SESSION_SECRET env var is not configured
+const SIGNING_SECRET =
+  (process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim()) ||
+  crypto.randomBytes(32).toString('hex');
+
+const revokedTokens = new Set<string>();
+const loginRateLimiter = new Map<string, { count: number; resetAt: number }>();
+
+function verifyAccessPassword(rawPassword: string): { ok: boolean; normalized: string } {
+  const normalized = String(rawPassword || '').trim().toLowerCase();
+  if (!normalized || normalized.length > 128) {
+    return { ok: false, normalized: '' };
+  }
+
+  const envPassword = process.env.TOPSTORE_ACCESS_PASSWORD;
+  if (envPassword && envPassword.trim().length > 0) {
+    const expectedNorm = envPassword.trim().toLowerCase();
+    const a = crypto.createHash('sha256').update(normalized, 'utf8').digest();
+    const b = crypto.createHash('sha256').update(expectedNorm, 'utf8').digest();
+    return { ok: crypto.timingSafeEqual(a, b), normalized };
+  }
+
+  const derived = crypto.scryptSync(normalized, PASSWORD_SALT, 64);
+  const expected = Buffer.from(DEFAULT_PASSWORD_SCRYPT_HEX, 'hex');
+  if (derived.length !== expected.length) {
+    return { ok: false, normalized: '' };
+  }
+  return { ok: crypto.timingSafeEqual(derived, expected), normalized };
+}
+
+function issueSignedSessionToken(role: string): { token: string; issuedAtMs: number; expiresAtMs: number } {
+  const issuedAtMs = Date.now();
+  const expiresAtMs = issuedAtMs + 24 * 60 * 60 * 1000;
+  const nonce = crypto.randomBytes(12).toString('hex');
+  const payloadObj = { role, iat: issuedAtMs, exp: expiresAtMs, nonce };
+  const payloadB64 = Buffer.from(JSON.stringify(payloadObj), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', SIGNING_SECRET).update(payloadB64).digest('base64url');
+  return {
+    token: `${payloadB64}.${sig}`,
+    issuedAtMs,
+    expiresAtMs
+  };
+}
+
+function verifySignedSessionToken(token: string | undefined): { valid: boolean; role?: string; exp?: number } {
+  if (!token || typeof token !== 'string' || !token.includes('.')) {
+    return { valid: false };
+  }
+  if (revokedTokens.has(token)) {
+    return { valid: false };
+  }
+  const [payloadB64, sig] = token.split('.');
+  if (!payloadB64 || !sig) {
+    return { valid: false };
+  }
+  const expectedSig = crypto.createHmac('sha256', SIGNING_SECRET).update(payloadB64).digest('base64url');
+  const sigBuf = Buffer.from(sig, 'utf8');
+  const expBuf = Buffer.from(expectedSig, 'utf8');
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return { valid: false };
+  }
+  try {
+    const decoded = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+    if (!decoded || typeof decoded.exp !== 'number' || decoded.exp <= Date.now()) {
+      return { valid: false };
+    }
+    const role = VALID_ROLES.has(decoded.role) ? decoded.role : 'owner';
+    return { valid: true, role, exp: decoded.exp };
+  } catch {
+    return { valid: false };
+  }
+}
+
+function extractBearerToken(req: express.Request): string | undefined {
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+    return authHeader.slice(7).trim();
+  }
+  return undefined;
+}
+
+function requireServerAuth(req: express.Request, res: express.Response, next: express.NextFunction) {
+  const token = extractBearerToken(req);
+  const check = verifySignedSessionToken(token);
+  if (!check.valid) {
+    return res.status(401).json({
+      success: false,
+      errorCode: 'UNAUTHORIZED',
+      message: 'انتهت الجلسة أو بيانات المصادقة غير صالحة. يرجى تسجيل الدخول.'
+    });
+  }
+  (req as any).authSession = check;
+  next();
+}
 
 async function startServer() {
   const app = express();
@@ -18,6 +121,7 @@ async function startServer() {
   const DATA_DIR = path.resolve(__dirname, 'src/data/tables');
   const SYNC_FILE = path.resolve(DATA_DIR, 'server_synced_data.json');
   const BACKUP_FILE = path.resolve(__dirname, 'src/data/user_backup.json');
+  const DEVICES_FILE = path.resolve(DATA_DIR, 'connected_devices.json');
 
   if (!fs.existsSync(DATA_DIR)) {
     try {
@@ -27,7 +131,7 @@ async function startServer() {
     }
   }
 
-  // Helper to load current master store
+  // Helper to load current local mirror store (used only as offline mirror fallback, never overrides Firestore)
   let serverStore: any = null;
   try {
     if (fs.existsSync(SYNC_FILE)) {
@@ -50,18 +154,66 @@ async function startServer() {
     next();
   });
 
-  // Auth endpoint
+  // Rate-limited Server Authentication Endpoint
   app.post('/api/auth/login', (req, res) => {
-    const { password } = req.body || {};
-    if (String(password || '').trim().toLowerCase() === 'masnaamasnaa') {
-      return res.json({ success: true, token: 'authenticated_masnaamasnaa', timestamp: Date.now() });
+    const clientIp = String(req.ip || req.socket?.remoteAddress || 'unknown');
+    const now = Date.now();
+    const limitState = loginRateLimiter.get(clientIp);
+    if (limitState && limitState.resetAt > now && limitState.count >= 15) {
+      return res.status(429).json({
+        success: false,
+        message: 'تم تجاوز الحد الأقصى لمحاولات الدخول. يرجى المحاولة بعد دقائق.'
+      });
     }
-    return res.status(401).json({ success: false, message: 'كلمة المرور غير صحيحة' });
+
+    const { password, role } = req.body || {};
+    const verification = verifyAccessPassword(String(password || ''));
+    if (!verification.ok) {
+      const nextCount = limitState && limitState.resetAt > now ? limitState.count + 1 : 1;
+      loginRateLimiter.set(clientIp, { count: nextCount, resetAt: now + 10 * 60 * 1000 });
+      return res.status(401).json({ success: false, message: 'كلمة المرور غير صحيحة' });
+    }
+
+    loginRateLimiter.delete(clientIp);
+    const assignedRole = typeof role === 'string' && VALID_ROLES.has(role) ? role : 'owner';
+    const session = issueSignedSessionToken(assignedRole);
+    const firebaseProof = crypto
+      .createHmac('sha256', verification.normalized)
+      .update(FIRESTORE_PROOF_CONTEXT)
+      .digest('hex');
+
+    return res.json({
+      success: true,
+      token: session.token,
+      role: assignedRole,
+      firebaseProof,
+      issuedAtMs: session.issuedAtMs,
+      expiresAtMs: session.expiresAtMs,
+      timestamp: now
+    });
   });
 
-  const DEVICES_FILE = path.resolve(DATA_DIR, 'connected_devices.json');
-  let deviceRecords: Record<string, any> = {};
+  app.post('/api/auth/verify', (req, res) => {
+    const token = extractBearerToken(req);
+    const check = verifySignedSessionToken(token);
+    if (!check.valid) {
+      return res.status(401).json({ success: false });
+    }
+    return res.json({ success: true, role: check.role, expiresAtMs: check.exp });
+  });
 
+  app.post('/api/auth/logout', (req, res) => {
+    const token = extractBearerToken(req);
+    if (token) {
+      revokedTokens.add(token);
+      if (revokedTokens.size > 5000) {
+        revokedTokens.clear();
+      }
+    }
+    return res.json({ success: true });
+  });
+
+  let deviceRecords: Record<string, any> = {};
   try {
     if (fs.existsSync(DEVICES_FILE)) {
       deviceRecords = JSON.parse(fs.readFileSync(DEVICES_FILE, 'utf-8'));
@@ -70,8 +222,7 @@ async function startServer() {
     console.warn('Could not read connected_devices.json', e);
   }
 
-  // Server revision tracking & SSE clients for real-time synchronization
-  let serverRevision = Date.now();
+  let serverRevision = Number(serverStore?.cloudRevision || Date.now());
   const sseClients = new Set<express.Response>();
 
   const broadcastSyncUpdate = (originDeviceId?: string) => {
@@ -84,34 +235,37 @@ async function startServer() {
     for (const client of sseClients) {
       try {
         client.write(`data: ${payload}\n\n`);
-      } catch (err) {
+      } catch {
         sseClients.delete(client);
       }
     }
   };
 
-  // Heartbeat to keep mobile and laptop SSE connections alive
   setInterval(() => {
     for (const client of sseClients) {
       try {
         client.write(`: heartbeat ${Date.now()}\n\n`);
-      } catch (err) {
+      } catch {
         sseClients.delete(client);
       }
     }
   }, 15000);
 
-  // SSE Stream endpoint for instant real-time synchronization across all devices
+  // Authenticated SSE Stream endpoint (accepts Bearer or short-lived query token from EventSource)
   app.get('/api/sync/stream', (req, res) => {
+    const token = extractBearerToken(req) || (typeof req.query.token === 'string' ? req.query.token : undefined);
+    const check = verifySignedSessionToken(token);
+    if (!check.valid) {
+      return res.status(401).json({ success: false, errorCode: 'UNAUTHORIZED' });
+    }
+
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
     res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
 
-    // Initial connection ack
     res.write(`data: ${JSON.stringify({ type: 'connected', revision: serverRevision, timestamp: Date.now() })}\n\n`);
-
     sseClients.add(res);
 
     req.on('close', () => {
@@ -119,19 +273,18 @@ async function startServer() {
     });
   });
 
-  // Pull synced data
-  app.get('/api/sync/pull', (req, res) => {
+  // Pull local mirror data (authenticated, strictly secondary offline mirror to Cloud Firestore)
+  app.get('/api/sync/pull', requireServerAuth, (req, res) => {
     try {
       if (fs.existsSync(SYNC_FILE)) {
         serverStore = JSON.parse(fs.readFileSync(SYNC_FILE, 'utf-8'));
       }
 
-      // Record device heartbeat if headers/query present
-      const deviceId = req.query.deviceId as string;
-      const deviceName = req.query.deviceName as string;
-      const deviceType = req.query.deviceType as string;
-      const browser = req.query.browser as string;
-      const os = req.query.os as string;
+      const deviceId = typeof req.query.deviceId === 'string' ? req.query.deviceId.slice(0, 128) : '';
+      const deviceName = typeof req.query.deviceName === 'string' ? req.query.deviceName.slice(0, 128) : '';
+      const deviceType = typeof req.query.deviceType === 'string' ? req.query.deviceType.slice(0, 32) : '';
+      const browser = typeof req.query.browser === 'string' ? req.query.browser.slice(0, 128) : '';
+      const os = typeof req.query.os === 'string' ? req.query.os.slice(0, 128) : '';
 
       if (deviceId) {
         deviceRecords[deviceId] = {
@@ -142,16 +295,18 @@ async function startServer() {
           os: os || deviceRecords[deviceId]?.os || 'غير محدد',
           lastSyncAt: new Date().toISOString(),
           lastAction: 'pull',
-          recordsCount: serverStore?.tables ? {
-            customers: serverStore.tables.customers?.length || 0,
-            orders: serverStore.tables.orders?.length || 0,
-            expenses: serverStore.tables.expenses?.length || 0,
-            journalEntries: serverStore.tables.journalEntries?.length || 0,
-          } : undefined
+          recordsCount: serverStore?.tables
+            ? {
+                customers: serverStore.tables.customers?.length || 0,
+                orders: serverStore.tables.orders?.length || 0,
+                expenses: serverStore.tables.expenses?.length || 0,
+                journalEntries: serverStore.tables.journalEntries?.length || 0
+              }
+            : undefined
         };
         try {
           fs.writeFileSync(DEVICES_FILE, JSON.stringify(deviceRecords, null, 2), 'utf-8');
-        } catch (e) {
+        } catch {
           // ignore
         }
       }
@@ -159,7 +314,7 @@ async function startServer() {
       res.json({
         success: true,
         data: serverStore,
-        revision: serverRevision,
+        revision: Number(serverStore?.cloudRevision || serverRevision),
         timestamp: Date.now()
       });
     } catch (err: any) {
@@ -167,14 +322,24 @@ async function startServer() {
     }
   });
 
-  // Push synced data
-  app.post('/api/sync/push', (req, res) => {
+  // Mirror confirmed Cloud Firestore state downward to local server store (authenticated)
+  app.post('/api/sync/push', requireServerAuth, (req, res) => {
     try {
-      const { data, device } = req.body || {};
+      const authSession = (req as any).authSession;
+      if (authSession?.role === 'viewer') {
+        return res.status(403).json({ success: false, message: 'صلاحية العرض فقط لا تسمح بالتعديل' });
+      }
+
+      const { data, device, cloudRevision } = req.body || {};
       if (data && data.tables) {
-        serverStore = data;
-        serverRevision = Date.now();
-        fs.writeFileSync(SYNC_FILE, JSON.stringify(data, null, 2), 'utf-8');
+        const incomingRev = Number(cloudRevision || data.cloudRevision || Date.now());
+        const existingRev = Number(serverStore?.cloudRevision || 0);
+        // Never allow an older mirror to overwrite a newer confirmed cloudRevision
+        if (!existingRev || incomingRev >= existingRev || req.body?.forceMirror) {
+          serverStore = { ...data, cloudRevision: incomingRev };
+          serverRevision = incomingRev;
+          fs.writeFileSync(SYNC_FILE, JSON.stringify(serverStore, null, 2), 'utf-8');
+        }
       }
 
       if (device && device.deviceId) {
@@ -182,21 +347,22 @@ async function startServer() {
           ...device,
           lastSyncAt: new Date().toISOString(),
           lastAction: 'push',
-          recordsCount: data?.tables ? {
-            customers: data.tables.customers?.length || 0,
-            orders: data.tables.orders?.length || 0,
-            expenses: data.tables.expenses?.length || 0,
-            journalEntries: data.tables.journalEntries?.length || 0,
-          } : undefined
+          recordsCount: data?.tables
+            ? {
+                customers: data.tables.customers?.length || 0,
+                orders: data.tables.orders?.length || 0,
+                expenses: data.tables.expenses?.length || 0,
+                journalEntries: data.tables.journalEntries?.length || 0
+              }
+            : undefined
         };
         try {
           fs.writeFileSync(DEVICES_FILE, JSON.stringify(deviceRecords, null, 2), 'utf-8');
-        } catch (e) {
+        } catch {
           // ignore
         }
       }
 
-      // Instantly notify all other connected laptops and phones
       broadcastSyncUpdate(device?.deviceId);
 
       res.json({
@@ -209,8 +375,8 @@ async function startServer() {
     }
   });
 
-  // Telemetry endpoint: list all known active syncing devices
-  app.get('/api/sync/devices', (req, res) => {
+  // Telemetry endpoint: list connected syncing devices (authenticated)
+  app.get('/api/sync/devices', requireServerAuth, (req, res) => {
     try {
       if (fs.existsSync(DEVICES_FILE)) {
         deviceRecords = JSON.parse(fs.readFileSync(DEVICES_FILE, 'utf-8'));
@@ -228,8 +394,8 @@ async function startServer() {
     }
   });
 
-  // Server-Side Smart Assistant Endpoint (Gemini 4 Hydrogen grounded on live verified snapshot)
-  app.post('/api/assistant/chat', async (req, res) => {
+  // Server-Side Smart Assistant Endpoint (authenticated)
+  app.post('/api/assistant/chat', requireServerAuth, async (req, res) => {
     const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey || apiKey.trim() === '') {
       return res.status(503).json({

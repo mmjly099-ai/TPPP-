@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import {
   User,
   onAuthStateChanged,
@@ -6,13 +6,19 @@ import {
   signOut
 } from 'firebase/auth';
 import {
+  Timestamp,
   collection,
+  deleteDoc,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
   onSnapshot,
   query,
+  runTransaction,
   serverTimestamp,
+  setDoc,
+  updateDoc,
   where,
   writeBatch,
   orderBy,
@@ -21,14 +27,19 @@ import {
 import { auth, db, testFirestoreConnection, FirestoreConnectionCheckResult } from './config';
 import { handleFirestoreError, OperationType } from './errors';
 import { getOrCreateCurrentDevice, DeviceSyncRecord } from '../utils/deviceTracker';
+import { getAuthSession, clearAuthSession } from '../utils/authSession';
+import { computeSha256Hex } from '../services/StoreSyncEngine';
+import { SyncAuthRole } from '../types';
 
-const CHUNK_CHAR_SIZE = 250_000; // ~250k chars (~500KB UTF-8 worst-case) safely below 1 MiB Firestore doc limit
+const CHUNK_CHAR_SIZE = 250_000; // ~250k chars safely below 650k rule & 1 MiB doc limit
 
 export interface CloudChunkInfo {
   storageMode: 'chunked_v2' | 'inline_v1';
   chunkCount: number;
   totalChars: number;
   revision: number;
+  activeVersionId?: string;
+  checksum?: string;
   originDeviceId?: string;
   updatedAtIso?: string;
 }
@@ -36,9 +47,22 @@ export interface CloudChunkInfo {
 export interface CloudStoreLoadResult {
   dataJson: string;
   revision: number;
+  activeVersionId?: string;
+  checksum?: string;
   originDeviceId?: string;
   updatedAtIso?: string;
   chunkCount: number;
+}
+
+export interface CloudSaveResult {
+  ok: boolean;
+  status: 'synced' | 'conflict' | 'offline' | 'error';
+  revision?: number;
+  activeVersionId?: string;
+  checksum?: string;
+  chunkCount?: number;
+  remoteRevision?: number;
+  errorMessage?: string;
 }
 
 export interface CloudAuditEntry {
@@ -57,8 +81,25 @@ export interface CloudSaveCounts {
   journalEntriesCount?: number;
 }
 
+export interface CloudSaveOptions {
+  expectedBaseRevision?: number;
+  tombstonesCount?: number;
+  pendingConflictsCount?: number;
+}
+
+export interface CloudManifestEvent {
+  revision: number;
+  activeVersionId?: string;
+  checksum?: string;
+  originDeviceId?: string;
+  updatedAtIso?: string;
+  chunkCount?: number;
+}
+
 interface FirebaseContextType {
   currentUser: User | null;
+  sessionAuthorized: boolean;
+  sessionRole: SyncAuthRole | null;
   loading: boolean;
   isSyncing: boolean;
   lastCloudSyncAt: string | null;
@@ -66,26 +107,39 @@ interface FirebaseContextType {
   chunkInfo: CloudChunkInfo | null;
   firebaseRealtimeStatus: 'connected' | 'disconnected' | 'idle';
   authError: string | null;
+  cloudError: string | null;
   anonymousProviderDisabled: boolean;
-  connectCloudWithPasswordSession: () => Promise<boolean>;
+  connectCloudWithPasswordSession: (firebaseProof?: string, role?: SyncAuthRole) => Promise<boolean>;
   logout: () => Promise<void>;
   testConnectionNow: () => Promise<FirestoreConnectionCheckResult>;
   saveStoreToCloud: (
     stateJson: string,
     summary?: string,
     counts?: CloudSaveCounts,
-    originDeviceId?: string
-  ) => Promise<boolean>;
+    originDeviceId?: string,
+    options?: CloudSaveOptions
+  ) => Promise<CloudSaveResult>;
   loadStoreFromCloud: () => Promise<CloudStoreLoadResult | null>;
-  subscribeToCloudStore: (
-    onRemoteManifest: (manifest: { revision: number; originDeviceId?: string; updatedAtIso?: string }) => void
-  ) => () => void;
+  subscribeToCloudStore: (onRemoteManifest: (manifest: CloudManifestEvent) => void) => () => void;
   getConnectedCloudDevices: () => Promise<DeviceSyncRecord[]>;
   getRecentCloudAuditLogs: () => Promise<CloudAuditEntry[]>;
+  recordSyncConflictInCloud: (conflict: {
+    id: string;
+    table: string;
+    recordId: string | number;
+    recordLabel: string;
+    conflictType: 'concurrent_edit' | 'edit_vs_delete';
+    localDeviceId: string;
+    remoteDeviceId: string;
+    status: 'pending' | 'resolved';
+    resolution?: 'local' | 'remote' | 'merged';
+  }) => Promise<void>;
 }
 
 const FirebaseContext = createContext<FirebaseContextType>({
   currentUser: null,
+  sessionAuthorized: false,
+  sessionRole: null,
   loading: true,
   isSyncing: false,
   lastCloudSyncAt: null,
@@ -93,15 +147,17 @@ const FirebaseContext = createContext<FirebaseContextType>({
   chunkInfo: null,
   firebaseRealtimeStatus: 'idle',
   authError: null,
+  cloudError: null,
   anonymousProviderDisabled: false,
   connectCloudWithPasswordSession: async () => false,
   logout: async () => {},
   testConnectionNow: async () => ({ ok: false, online: false, latencyMs: 0, message: '' }),
-  saveStoreToCloud: async () => false,
+  saveStoreToCloud: async () => ({ ok: false, status: 'error' }),
   loadStoreFromCloud: async () => null,
   subscribeToCloudStore: () => () => {},
   getConnectedCloudDevices: async () => [],
-  getRecentCloudAuditLogs: async () => []
+  getRecentCloudAuditLogs: async () => [],
+  recordSyncConflictInCloud: async () => {}
 });
 
 export const useFirebase = () => useContext(FirebaseContext);
@@ -119,8 +175,25 @@ function toIsoDate(val: any): string {
   return '';
 }
 
+function sanitizeDocId(raw: string): string {
+  return String(raw || 'device').replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 128) || 'device';
+}
+
+function isPermissionDeniedError(err: unknown): boolean {
+  const code = String((err as any)?.code || '').toLowerCase();
+  const msg = String((err as any)?.message || err || '').toLowerCase();
+  return (
+    code.includes('permission-denied') ||
+    msg.includes('missing or insufficient permissions') ||
+    msg.includes('permission_denied') ||
+    msg.includes('permission-denied')
+  );
+}
+
 export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [currentUser, setCurrentUser] = useState<User | null>(null);
+  const [sessionAuthorized, setSessionAuthorized] = useState(false);
+  const [sessionRole, setSessionRole] = useState<SyncAuthRole | null>(null);
   const [loading, setLoading] = useState(true);
   const [isSyncing, setIsSyncing] = useState(false);
   const [lastCloudSyncAt, setLastCloudSyncAt] = useState<string | null>(null);
@@ -128,13 +201,24 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [chunkInfo, setChunkInfo] = useState<CloudChunkInfo | null>(null);
   const [firebaseRealtimeStatus, setFirebaseRealtimeStatus] = useState<'connected' | 'disconnected' | 'idle'>('idle');
   const [authError, setAuthError] = useState<string | null>(null);
+  const [cloudError, setCloudError] = useState<string | null>(null);
   const [anonymousProviderDisabled, setAnonymousProviderDisabled] = useState(false);
+  const activeOpRef = useRef(0);
+  const isLoggingOutRef = useRef(false);
+  const logoutPromiseRef = useRef<Promise<void> | null>(null);
+  const activeUnsubsRef = useRef<Set<() => void>>(new Set());
+  const recoveryPromiseRef = useRef<Promise<boolean> | null>(null);
+  const lastRecoveryAttemptRef = useRef(0);
+  const lastSessionKeepaliveRef = useRef(0);
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (user) => {
       setCurrentUser(user);
       setLoading(false);
-      if (user) {
+      if (!user) {
+        setSessionAuthorized(false);
+        setSessionRole(null);
+      } else {
         setAuthError(null);
         setAnonymousProviderDisabled(false);
       }
@@ -143,265 +227,598 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     return () => unsubscribe();
   }, []);
 
-  const connectCloudWithPasswordSession = useCallback(async (): Promise<boolean> => {
-    setAuthError(null);
-    if (auth.currentUser) {
-      setAnonymousProviderDisabled(false);
-      return true;
-    }
-    try {
-      await signInAnonymously(auth);
-      setAnonymousProviderDisabled(false);
-      return true;
-    } catch (error: any) {
-      const code = String(error?.code || '');
-      if (
-        code === 'auth/operation-not-allowed' ||
-        code === 'auth/admin-restricted-operation'
-      ) {
-        setAnonymousProviderDisabled(true);
-        setAuthError(
-          'يرجى تفعيل خيار "Anonymous" (المصادقة السحابية بدون بريد) مرة واحدة فقط من إعدادات Firebase Authentication لتشغيل المزامنة التلقائية لكافة الأجهزة.'
-        );
+  const registerVerifiedCloudSession = useCallback(
+    async (user: User, firebaseProof: string, role: SyncAuthRole): Promise<boolean> => {
+      if (isLoggingOutRef.current) return false;
+      const dev = getOrCreateCurrentDevice();
+      const safeDevId = sanitizeDocId(dev.deviceId);
+      const sessionRef = doc(db, 'store_sessions', user.uid);
+      const memSession = getAuthSession();
+      const baseNowMs = Math.max(Date.now(), memSession?.issuedAtMs || 0);
+      const expiresAt = Timestamp.fromMillis(baseNowMs + 24 * 60 * 60 * 1000);
+
+      const buildFullSessionDoc = () => ({
+        uid: user.uid,
+        role,
+        deviceId: safeDevId,
+        sessionProof: firebaseProof,
+        revoked: false,
+        issuedAt: serverTimestamp(),
+        expiresAt,
+        updatedAt: serverTimestamp()
+      });
+
+      try {
+        let existingSnap = null;
+        try {
+          existingSnap = await getDocFromServer(sessionRef);
+        } catch {
+          existingSnap = await getDoc(sessionRef).catch(() => null);
+        }
+
+        if (isLoggingOutRef.current) return false;
+
+        if (existingSnap && existingSnap.exists()) {
+          try {
+            await updateDoc(sessionRef, {
+              role,
+              deviceId: safeDevId,
+              sessionProof: firebaseProof,
+              revoked: false,
+              expiresAt,
+              updatedAt: serverTimestamp()
+            });
+          } catch {
+            // Replace legacy or mismatched session document cleanly (delete first because update rule locks issuedAt)
+            await deleteDoc(sessionRef).catch(() => {});
+            await setDoc(sessionRef, buildFullSessionDoc());
+          }
+        } else {
+          try {
+            await setDoc(sessionRef, buildFullSessionDoc());
+          } catch {
+            await deleteDoc(sessionRef).catch(() => {});
+            await setDoc(sessionRef, buildFullSessionDoc());
+          }
+        }
+
+        if (isLoggingOutRef.current) return false;
+        lastSessionKeepaliveRef.current = Date.now();
+        setCurrentUser(user);
+        setSessionAuthorized(true);
+        setSessionRole(role);
+        setAuthError(null);
+        return true;
+      } catch (err: any) {
+        if (!isLoggingOutRef.current) {
+          setSessionAuthorized(false);
+          const msg = err?.message || 'فشل تسجيل تفويض الجلسة في Cloud Firestore';
+          setAuthError(msg);
+        }
         return false;
       }
-      setAuthError(error?.message || 'تعذر بدء جلسة المزامنة السحابية');
+    },
+    []
+  );
+
+  const tryRecoverCloudSession = useCallback(async (): Promise<boolean> => {
+    if (isLoggingOutRef.current) return false;
+    if (recoveryPromiseRef.current) {
+      return await recoveryPromiseRef.current;
+    }
+
+    const now = Date.now();
+    if (now - lastRecoveryAttemptRef.current < 10_000) {
       return false;
     }
-  }, []);
+    lastRecoveryAttemptRef.current = now;
+
+    const run = (async () => {
+      try {
+        if (isLoggingOutRef.current) return false;
+        const mem = getAuthSession();
+        if (!mem?.firebaseProof) return false;
+
+        let user = auth.currentUser;
+        if (!user) {
+          const cred = await signInAnonymously(auth);
+          user = cred.user;
+        }
+        if (!user || isLoggingOutRef.current) return false;
+        return await registerVerifiedCloudSession(user, mem.firebaseProof, mem.role || 'owner');
+      } catch {
+        return false;
+      } finally {
+        recoveryPromiseRef.current = null;
+      }
+    })();
+
+    recoveryPromiseRef.current = run;
+    return await run;
+  }, [registerVerifiedCloudSession]);
+
+  // Periodic keepalive renewal while session is active so >24h open tabs stay authorized without permission drops
+  useEffect(() => {
+    if (!sessionAuthorized || !currentUser) return;
+
+    const renewIfNeeded = () => {
+      if (isLoggingOutRef.current) return;
+      const mem = getAuthSession();
+      const user = auth.currentUser;
+      if (!mem?.firebaseProof || !user) return;
+      if (Date.now() - lastSessionKeepaliveRef.current < 4 * 60 * 60 * 1000) return;
+      void registerVerifiedCloudSession(user, mem.firebaseProof, mem.role || 'owner');
+    };
+
+    const intervalId = setInterval(renewIfNeeded, 60 * 60 * 1000);
+    const onVisibility = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        renewIfNeeded();
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibility);
+    }
+    return () => {
+      clearInterval(intervalId);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibility);
+      }
+    };
+  }, [sessionAuthorized, currentUser, registerVerifiedCloudSession]);
+
+  const connectCloudWithPasswordSession = useCallback(
+    async (explicitProof?: string, explicitRole?: SyncAuthRole): Promise<boolean> => {
+      if (logoutPromiseRef.current) {
+        await logoutPromiseRef.current.catch(() => {});
+      }
+      isLoggingOutRef.current = false;
+      setAuthError(null);
+
+      const memSession = getAuthSession();
+      const proof = explicitProof || memSession?.firebaseProof;
+      const role: SyncAuthRole = explicitRole || memSession?.role || 'owner';
+
+      if (!proof) {
+        setAuthError('يرجى تسجيل الدخول بكلمة مرور النظام لتفعيل التفويض السحابي.');
+        setSessionAuthorized(false);
+        return false;
+      }
+
+      let user = auth.currentUser;
+      if (!user) {
+        try {
+          const cred = await signInAnonymously(auth);
+          user = cred.user;
+          setAnonymousProviderDisabled(false);
+        } catch (error: any) {
+          const code = String(error?.code || '');
+          if (code === 'auth/operation-not-allowed' || code === 'auth/admin-restricted-operation') {
+            setAnonymousProviderDisabled(true);
+            setAuthError(
+              'يرجى تفعيل خيار Anonymous في إعدادات Firebase Authentication لتشغيل المزامنة.'
+            );
+            return false;
+          }
+          setAuthError(error?.message || 'تعذر بدء جلسة المزامنة السحابية');
+          return false;
+        }
+      }
+
+      if (!user) return false;
+      return await registerVerifiedCloudSession(user, proof, role);
+    },
+    [registerVerifiedCloudSession]
+  );
 
   const logout = useCallback(async () => {
-    try {
-      await signOut(auth);
-      setFirebaseRealtimeStatus('idle');
-    } catch (error) {
-      console.error('Sign-Out failed:', error);
+    if (logoutPromiseRef.current) {
+      return await logoutPromiseRef.current;
     }
+
+    const op = (async () => {
+      isLoggingOutRef.current = true;
+
+      // 1. Tear down all active Firestore onSnapshot listeners BEFORE revoking store_sessions/{uid}
+      //    so Firestore never fires PERMISSION_DENIED onto a live listener during sign-out.
+      const unsubs: Array<() => void> = Array.from(activeUnsubsRef.current.values());
+      activeUnsubsRef.current.clear();
+      for (const unsub of unsubs) {
+        try {
+          unsub();
+        } catch {
+          // ignore cleanup error
+        }
+      }
+
+      // 2. Clear client authorization state immediately
+      clearAuthSession();
+      setSessionAuthorized(false);
+      setSessionRole(null);
+      setFirebaseRealtimeStatus('idle');
+
+      // 3. Allow Firestore SDK a brief tick to close active watch streams cleanly
+      await new Promise((resolve) => setTimeout(resolve, 80));
+
+      try {
+        const user = auth.currentUser;
+        if (user) {
+          try {
+            await updateDoc(doc(db, 'store_sessions', user.uid), {
+              revoked: true,
+              updatedAt: serverTimestamp()
+            });
+          } catch {
+            // ignore if offline or already removed
+          }
+        }
+        await signOut(auth);
+      } catch (error) {
+        console.error('Sign-Out failed:', error);
+      } finally {
+        isLoggingOutRef.current = false;
+        logoutPromiseRef.current = null;
+      }
+    })();
+
+    logoutPromiseRef.current = op;
+    return await op;
   }, []);
 
   const testConnectionNow = useCallback(async () => {
     return await testFirestoreConnection();
   }, []);
 
-  const saveStoreToCloud = useCallback(async (
-    stateJson: string,
-    summary: string = 'تحديث المزامنة السحابية',
-    counts?: CloudSaveCounts,
-    originDeviceId?: string
-  ): Promise<boolean> => {
-    const activeUser = auth.currentUser || currentUser;
-    if (!activeUser) return false;
-    setIsSyncing(true);
-    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    const statePath = 'store_state/main_backup';
-
+  const cleanupOldVersionedShards = useCallback(async (versionId: string, chunkCount: number) => {
+    if (!/^v_[0-9]+$/.test(versionId) || chunkCount <= 0) return;
     try {
-      const currentDev = getOrCreateCurrentDevice();
-      const deviceId = (originDeviceId || currentDev.deviceId).replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 128);
-      const revision = Date.now();
-      const totalChars = stateJson.length;
-
-      // Split into ~250k char shards so each Firestore doc remains well below 1 MiB
-      const chunks: string[] = [];
-      for (let i = 0; i < totalChars; i += CHUNK_CHAR_SIZE) {
-        chunks.push(stateJson.slice(i, i + CHUNK_CHAR_SIZE));
-      }
-      if (chunks.length === 0) {
-        chunks.push('{}');
-      }
-
-      const stateRef = doc(db, 'store_state', 'main_backup');
-      let existingChunkCount = 0;
-      let stateExists = false;
-
-      try {
-        const existingStateSnap = await getDoc(stateRef);
-        stateExists = existingStateSnap.exists();
-        if (stateExists) {
-          existingChunkCount = Number(existingStateSnap.data()?.chunkCount || 0);
+      for (let start = 0; start < chunkCount; start += 10) {
+        const batch = writeBatch(db);
+        const end = Math.min(start + 10, chunkCount);
+        for (let i = start; i < end; i++) {
+          batch.delete(doc(db, 'store_shards', `main_backup_${versionId}_c_${i}`));
         }
-      } catch (readErr) {
-        const msg = readErr instanceof Error ? readErr.message : String(readErr);
-        if (msg.includes('Missing or insufficient permissions') || msg.includes('permission-denied')) {
-          handleFirestoreError(readErr, OperationType.GET, statePath);
-        }
+        await batch.commit();
       }
+    } catch {
+      // Best-effort cleanup only
+    }
+  }, []);
 
-      const shardExistsFlags = await Promise.all(
-        chunks.map(async (_, idx) => {
-          const shardId = `main_backup_c_${idx}`;
-          try {
-            const snap = await getDoc(doc(db, 'store_shards', shardId));
-            return snap.exists();
-          } catch {
-            return false;
-          }
-        })
-      );
-
-      const deviceRef = doc(db, 'connected_devices', deviceId);
-      let deviceExists = false;
-      try {
-        const devSnap = await getDoc(deviceRef);
-        deviceExists = devSnap.exists();
-      } catch {
-        deviceExists = false;
-      }
-
-      const firstBatch = writeBatch(db);
-
-      const manifestMutable = {
-        userId: activeUser.uid,
-        version: '2.0.0',
-        storageMode: 'chunked_v2',
-        chunkCount: chunks.length,
-        totalChars,
-        revision,
-        originDeviceId: deviceId,
-        dataJson: '',
-        summary: summary.slice(0, 500),
-        updatedAt: serverTimestamp()
-      };
-
-      if (stateExists) {
-        firstBatch.update(stateRef, manifestMutable);
-      } else {
-        firstBatch.set(stateRef, {
-          id: 'main_backup',
-          ...manifestMutable,
-          createdAt: serverTimestamp()
-        });
-      }
-
-      const firstBatchShardCount = Math.min(chunks.length, 8);
-      for (let i = 0; i < firstBatchShardCount; i++) {
-        const shardId = `main_backup_c_${i}`;
-        const shardRef = doc(db, 'store_shards', shardId);
-        const shardMutable = {
-          userId: activeUser.uid,
-          shardIndex: i,
-          chunkCount: chunks.length,
-          revision,
-          payload: chunks[i],
-          updatedAt: serverTimestamp()
+  const saveStoreToCloud = useCallback(
+    async (
+      stateJson: string,
+      summary: string = 'تحديث المزامنة السحابية',
+      counts?: CloudSaveCounts,
+      originDeviceId?: string,
+      options?: CloudSaveOptions
+    ): Promise<CloudSaveResult> => {
+      const activeUser = auth.currentUser || currentUser;
+      if (!activeUser || !sessionAuthorized) {
+        return {
+          ok: false,
+          status: 'error',
+          errorMessage: 'الجلسة السحابية غير مفوضة. يرجى تسجيل الدخول.'
         };
+      }
 
-        if (shardExistsFlags[i]) {
-          firstBatch.update(shardRef, shardMutable);
-        } else {
-          firstBatch.set(shardRef, {
-            id: shardId,
-            stateId: 'main_backup',
-            ...shardMutable,
-            createdAt: serverTimestamp()
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        return {
+          ok: false,
+          status: 'offline',
+          errorMessage: 'لا يوجد اتصال بالإنترنت — تم حفظ التغييرات محلياً بانتظار المزامنة.'
+        };
+      }
+
+      const opId = ++activeOpRef.current;
+      setIsSyncing(true);
+      setCloudError(null);
+      const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const statePath = 'store_state/main_backup';
+
+      try {
+        const currentDev = getOrCreateCurrentDevice();
+        const deviceId = sanitizeDocId(originDeviceId || currentDev.deviceId);
+        const totalChars = stateJson.length;
+        const checksum = await computeSha256Hex(stateJson);
+
+        const chunks: string[] = [];
+        for (let i = 0; i < totalChars; i += CHUNK_CHAR_SIZE) {
+          chunks.push(stateJson.slice(i, i + CHUNK_CHAR_SIZE));
+        }
+        if (chunks.length === 0) {
+          chunks.push('{}');
+        }
+
+        const shardChecksums = await Promise.all(chunks.map((c) => computeSha256Hex(c)));
+
+        const stateRef = doc(db, 'store_state', 'main_backup');
+        let currentManifestSnap;
+        try {
+          currentManifestSnap = await getDocFromServer(stateRef);
+        } catch (readErr: any) {
+          if (isLoggingOutRef.current) {
+            return { ok: false, status: 'error', errorMessage: 'تم تسجيل الخروج.' };
+          }
+          if (isPermissionDeniedError(readErr) && (await tryRecoverCloudSession())) {
+            try {
+              currentManifestSnap = await getDocFromServer(stateRef);
+            } catch (retryErr: any) {
+              const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr);
+              handleFirestoreError(retryErr, OperationType.GET, statePath);
+              return { ok: false, status: 'error', errorMessage: retryMsg };
+            }
+          } else {
+            const msg = readErr instanceof Error ? readErr.message : String(readErr);
+            if (msg.includes('offline') || msg.includes('Failed to get document')) {
+              return { ok: false, status: 'offline', errorMessage: 'تعذر الوصول إلى خادم Cloud Firestore.' };
+            }
+            handleFirestoreError(readErr, OperationType.GET, statePath);
+            return { ok: false, status: 'error', errorMessage: msg };
+          }
+        }
+
+        const stateExists = currentManifestSnap.exists();
+        const remoteData = stateExists ? currentManifestSnap.data() : null;
+        const currentRemoteRev = remoteData ? Number(remoteData.revision || 0) : 0;
+        const previousActiveVersionId = remoteData?.activeVersionId as string | undefined;
+        const previousChunkCount = Number(remoteData?.chunkCount || 0);
+
+        if (
+          stateExists &&
+          options?.expectedBaseRevision !== undefined &&
+          currentRemoteRev !== options.expectedBaseRevision
+        ) {
+          return {
+            ok: false,
+            status: 'conflict',
+            remoteRevision: currentRemoteRev
+          };
+        }
+
+        const newRevision = Math.max(Date.now(), currentRemoteRev + 1);
+        const newVersionId = `v_${newRevision}`;
+
+        // Bootstrap state manifest first ONLY if brand-new empty DB (so shard exists() rule passes)
+        if (!stateExists) {
+          await setDoc(stateRef, {
+            id: 'main_backup',
+            userId: activeUser.uid,
+            version: '2.1.0',
+            storageMode: 'chunked_v2',
+            chunkCount: 0,
+            totalChars: 0,
+            revision: 0,
+            originDeviceId: deviceId,
+            deviceId,
+            dataJson: '',
+            summary: 'تهيئة سجل المتجر',
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp()
           });
         }
-      }
 
-      const latencyMs = Math.max(1, Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0));
-      const nowIso = new Date().toISOString();
-
-      const deviceMutable = {
-        userId: activeUser.uid,
-        deviceName: currentDev.deviceName.slice(0, 128),
-        deviceType: currentDev.deviceType,
-        browser: currentDev.browser.slice(0, 128),
-        os: currentDev.os.slice(0, 128),
-        syncType: 'firebase_push' as const,
-        syncStatus: 'success' as const,
-        customersCount: counts?.customersCount ?? 0,
-        ordersCount: counts?.ordersCount ?? 0,
-        expensesCount: counts?.expensesCount ?? 0,
-        journalEntriesCount: counts?.journalEntriesCount ?? 0,
-        latencyMs,
-        lastSyncIso: nowIso,
-        updatedAt: serverTimestamp()
-      };
-
-      if (deviceExists) {
-        firstBatch.update(deviceRef, deviceMutable);
-      } else {
-        firstBatch.set(deviceRef, {
-          deviceId,
-          ...deviceMutable,
-          createdAt: serverTimestamp()
-        });
-      }
-
-      const logId = `log_${revision}`;
-      firstBatch.set(doc(db, 'cloud_audit_logs', logId), {
-        id: logId,
-        userId: activeUser.uid,
-        action: 'cloud_backup',
-        entityType: 'store_state',
-        details: `${summary.slice(0, 200)} (${chunks.length} أجزاء / ${(totalChars / 1024).toFixed(0)} KB)`.slice(0, 1000),
-        createdAt: serverTimestamp()
-      });
-
-      await firstBatch.commit();
-
-      for (let start = 8; start < chunks.length; start += 8) {
-        const extraBatch = writeBatch(db);
-        const end = Math.min(start + 8, chunks.length);
-        for (let i = start; i < end; i++) {
-          const shardId = `main_backup_c_${i}`;
-          const shardRef = doc(db, 'store_shards', shardId);
-          const shardMutable = {
-            userId: activeUser.uid,
-            shardIndex: i,
-            chunkCount: chunks.length,
-            revision,
-            payload: chunks[i],
-            updatedAt: serverTimestamp()
-          };
-          if (shardExistsFlags[i]) {
-            extraBatch.update(shardRef, shardMutable);
-          } else {
-            extraBatch.set(shardRef, {
+        // Stage ALL immutable versioned shards BEFORE updating manifest (zero partial reads!)
+        const SHARD_BATCH_SIZE = 6;
+        for (let start = 0; start < chunks.length; start += SHARD_BATCH_SIZE) {
+          const batch = writeBatch(db);
+          const end = Math.min(start + SHARD_BATCH_SIZE, chunks.length);
+          for (let i = start; i < end; i++) {
+            const shardId = `main_backup_${newVersionId}_c_${i}`;
+            batch.set(doc(db, 'store_shards', shardId), {
               id: shardId,
               stateId: 'main_backup',
-              ...shardMutable,
-              createdAt: serverTimestamp()
+              userId: activeUser.uid,
+              versionId: newVersionId,
+              shardIndex: i,
+              chunkCount: chunks.length,
+              revision: newRevision,
+              checksum: shardChecksums[i],
+              payload: chunks[i],
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp()
             });
           }
+          await batch.commit();
         }
-        await extraBatch.commit();
-      }
 
-      if (existingChunkCount > chunks.length) {
-        const cleanupBatch = writeBatch(db);
-        for (let i = chunks.length; i < existingChunkCount; i++) {
-          cleanupBatch.delete(doc(db, 'store_shards', `main_backup_c_${i}`));
+        const deviceRef = doc(db, 'connected_devices', deviceId);
+        let deviceExists = false;
+        try {
+          const devSnap = await getDoc(deviceRef);
+          deviceExists = devSnap.exists();
+        } catch {
+          deviceExists = false;
         }
-        await cleanupBatch.commit();
-      }
 
-      setCloudRevision(revision);
-      setLastCloudSyncAt(new Date().toLocaleTimeString('ar-YE'));
-      setChunkInfo({
-        storageMode: 'chunked_v2',
-        chunkCount: chunks.length,
-        totalChars,
-        revision,
-        originDeviceId: deviceId,
-        updatedAtIso: nowIso
-      });
-      return true;
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, statePath);
-    } finally {
-      setIsSyncing(false);
-    }
-  }, [currentUser]);
+        const latencyMs = Math.max(
+          1,
+          Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0)
+        );
+        const nowIso = new Date().toISOString();
+
+        // Atomic Manifest Switch via Firestore Transaction with Optimistic Concurrency Check
+        try {
+          await runTransaction(db, async (tx) => {
+            const txStateSnap = await tx.get(stateRef);
+            const txRemoteRev = txStateSnap.exists() ? Number(txStateSnap.data()?.revision || 0) : 0;
+            if (
+              txStateSnap.exists() &&
+              options?.expectedBaseRevision !== undefined &&
+              txRemoteRev !== options.expectedBaseRevision &&
+              txRemoteRev !== 0
+            ) {
+              throw new Error(`VERSION_CONFLICT:${txRemoteRev}`);
+            }
+
+            const manifestMutable: Record<string, any> = {
+              userId: activeUser.uid,
+              version: '2.1.0',
+              activeVersionId: newVersionId,
+              storageMode: 'chunked_v2',
+              chunkCount: chunks.length,
+              totalChars,
+              revision: newRevision,
+              baseRevision: txRemoteRev,
+              checksum,
+              originDeviceId: deviceId,
+              deviceId,
+              schemaVersion: 2,
+              tombstonesCount: Number(options?.tombstonesCount || 0),
+              pendingConflictsCount: Number(options?.pendingConflictsCount || 0),
+              dataJson: '',
+              summary: summary.slice(0, 500),
+              updatedAt: serverTimestamp()
+            };
+
+            if (txStateSnap.exists()) {
+              tx.update(stateRef, manifestMutable);
+            } else {
+              tx.set(stateRef, {
+                id: 'main_backup',
+                ...manifestMutable,
+                createdAt: serverTimestamp()
+              });
+            }
+
+            const deviceMutable = {
+              userId: activeUser.uid,
+              deviceName: currentDev.deviceName.slice(0, 128),
+              deviceType: currentDev.deviceType,
+              browser: currentDev.browser.slice(0, 128),
+              os: currentDev.os.slice(0, 128),
+              syncType: 'firebase_push' as const,
+              syncStatus:
+                Number(options?.pendingConflictsCount || 0) > 0
+                  ? ('conflict' as const)
+                  : ('success' as const),
+              customersCount: counts?.customersCount ?? 0,
+              ordersCount: counts?.ordersCount ?? 0,
+              expensesCount: counts?.expensesCount ?? 0,
+              journalEntriesCount: counts?.journalEntriesCount ?? 0,
+              latencyMs,
+              lastSyncIso: nowIso,
+              updatedAt: serverTimestamp()
+            };
+
+            if (deviceExists) {
+              tx.update(deviceRef, deviceMutable);
+            } else {
+              tx.set(deviceRef, {
+                deviceId,
+                ...deviceMutable,
+                createdAt: serverTimestamp()
+              });
+            }
+
+            const logId = sanitizeDocId(`log_${newRevision}_${deviceId.slice(0, 12)}`);
+            tx.set(doc(db, 'cloud_audit_logs', logId), {
+              id: logId,
+              userId: activeUser.uid,
+              action: 'cloud_backup',
+              entityType: 'store_state',
+              details: `${summary.slice(0, 200)} [${newVersionId}] (${chunks.length} أجزاء / ${(totalChars / 1024).toFixed(0)} KB)`.slice(
+                0,
+                1000
+              ),
+              createdAt: serverTimestamp()
+            });
+          });
+        } catch (txErr: any) {
+          const msg = txErr instanceof Error ? txErr.message : String(txErr);
+          if (msg.startsWith('VERSION_CONFLICT:')) {
+            const conflictRev = Number(msg.split(':')[1] || 0);
+            void cleanupOldVersionedShards(newVersionId, chunks.length);
+            return {
+              ok: false,
+              status: 'conflict',
+              remoteRevision: conflictRev
+            };
+          }
+          void cleanupOldVersionedShards(newVersionId, chunks.length);
+          throw txErr;
+        }
+
+        // Safely clean up prior temporary versioned shards after a grace period so concurrent readers finish
+        if (
+          previousActiveVersionId &&
+          previousActiveVersionId !== newVersionId &&
+          /^v_[0-9]+$/.test(previousActiveVersionId) &&
+          previousChunkCount > 0
+        ) {
+          setTimeout(() => {
+            void cleanupOldVersionedShards(previousActiveVersionId, previousChunkCount);
+          }, 8000);
+        }
+
+        setCloudRevision(newRevision);
+        setLastCloudSyncAt(new Date().toLocaleTimeString('ar-YE'));
+        setChunkInfo({
+          storageMode: 'chunked_v2',
+          chunkCount: chunks.length,
+          totalChars,
+          revision: newRevision,
+          activeVersionId: newVersionId,
+          checksum,
+          originDeviceId: deviceId,
+          updatedAtIso: nowIso
+        });
+
+        return {
+          ok: true,
+          status: 'synced',
+          revision: newRevision,
+          activeVersionId: newVersionId,
+          checksum,
+          chunkCount: chunks.length
+        };
+      } catch (err: any) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const isOffline =
+          msg.includes('offline') ||
+          msg.includes('network') ||
+          (typeof navigator !== 'undefined' && navigator.onLine === false);
+        setCloudError(msg);
+        if (isOffline) {
+          return { ok: false, status: 'offline', errorMessage: 'انقطع الاتصال بالإنترنت أثناء الحفظ السحابي.' };
+        }
+        try {
+          handleFirestoreError(err, OperationType.WRITE, statePath);
+        } catch (handled: any) {
+          return { ok: false, status: 'error', errorMessage: handled?.message || msg };
+        }
+        return { ok: false, status: 'error', errorMessage: msg };
+      } finally {
+        if (opId === activeOpRef.current) {
+          setIsSyncing(false);
+        }
+      }
+    },
+    [currentUser, sessionAuthorized, cleanupOldVersionedShards]
+  );
 
   const loadStoreFromCloud = useCallback(async (): Promise<CloudStoreLoadResult | null> => {
     const activeUser = auth.currentUser || currentUser;
-    if (!activeUser) return null;
+    if (!activeUser || !sessionAuthorized || isLoggingOutRef.current) return null;
     setIsSyncing(true);
+    setCloudError(null);
     const statePath = 'store_state/main_backup';
     try {
       const stateRef = doc(db, 'store_state', 'main_backup');
-      const snap = await getDoc(stateRef);
+      let snap;
+      try {
+        snap = await getDocFromServer(stateRef);
+      } catch (readErr: any) {
+        if (isLoggingOutRef.current) return null;
+        if (isPermissionDeniedError(readErr) && (await tryRecoverCloudSession())) {
+          snap = await getDocFromServer(stateRef);
+        } else {
+          if (isPermissionDeniedError(readErr)) {
+            handleFirestoreError(readErr, OperationType.GET, statePath);
+          }
+          throw readErr;
+        }
+      }
       if (!snap.exists()) {
         return null;
       }
@@ -409,27 +826,78 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       const data = snap.data();
       const updatedAtIso = toIsoDate(data.updatedAt);
       const revision = Number(data.revision || 0);
-      const originDeviceId = data.originDeviceId as string | undefined;
+      const activeVersionId = data.activeVersionId as string | undefined;
+      const expectedChecksum = data.checksum as string | undefined;
+      const expectedTotalChars = Number(data.totalChars || 0);
+      const originDeviceId = (data.originDeviceId || data.deviceId) as string | undefined;
 
       if (data.storageMode === 'chunked_v2' && Number(data.chunkCount || 0) > 0) {
         const count = Number(data.chunkCount);
+        const shardPrefix =
+          activeVersionId && /^v_[0-9]+$/.test(activeVersionId)
+            ? `main_backup_${activeVersionId}_c_`
+            : 'main_backup_c_';
+
         const shardPayloads = await Promise.all(
           Array.from({ length: count }, async (_, idx) => {
-            const shardId = `main_backup_c_${idx}`;
+            const shardId = `${shardPrefix}${idx}`;
             const shardPath = `store_shards/${shardId}`;
             try {
-              const shardSnap = await getDoc(doc(db, 'store_shards', shardId));
-              if (!shardSnap.exists()) {
-                throw new Error(`Missing shard ${shardId}`);
+              let shardSnap;
+              try {
+                shardSnap = await getDocFromServer(doc(db, 'store_shards', shardId));
+              } catch (firstErr: any) {
+                if (isLoggingOutRef.current) throw firstErr;
+                if (isPermissionDeniedError(firstErr) && (await tryRecoverCloudSession())) {
+                  shardSnap = await getDocFromServer(doc(db, 'store_shards', shardId));
+                } else {
+                  throw firstErr;
+                }
               }
-              return String(shardSnap.data()?.payload || '');
+              if (!shardSnap.exists()) {
+                throw new Error(`الجزء السحابي مفقود: ${shardId}`);
+              }
+              const sData = shardSnap.data();
+              if (Number(sData.shardIndex) !== idx) {
+                throw new Error(`تلف في ترتيب الجزء السحابي ${shardId}`);
+              }
+              if (Number(sData.chunkCount) !== count) {
+                throw new Error(`تضارب عدد الأجزاء في ${shardId}`);
+              }
+              if (revision > 0 && Number(sData.revision) !== revision) {
+                throw new Error(`الجزء ${shardId} ينتمي لإصدار مختلف (${sData.revision} != ${revision})`);
+              }
+              return String(sData.payload || '');
             } catch (shardErr) {
-              handleFirestoreError(shardErr, OperationType.GET, shardPath);
+              if (!isLoggingOutRef.current && isPermissionDeniedError(shardErr)) {
+                handleFirestoreError(shardErr, OperationType.GET, shardPath);
+              }
+              throw shardErr;
             }
           })
         );
 
         const joined = shardPayloads.join('');
+        if (expectedTotalChars > 0 && joined.length !== expectedTotalChars) {
+          throw new Error(
+            `عدم تطابق حجم البيانات السحابية (${joined.length} != ${expectedTotalChars}). تم رفض النسخة الجزئية لحماية البيانات.`
+          );
+        }
+
+        if (expectedChecksum) {
+          const actualChecksum = await computeSha256Hex(joined);
+          if (actualChecksum !== expectedChecksum) {
+            throw new Error(
+              'فشل التحقق من Checksum للنسخة السحابية. تم رفض القراءة التالفة لحماية النظام.'
+            );
+          }
+        }
+
+        const parsedCheck = JSON.parse(joined);
+        if (!parsedCheck || !parsedCheck.tables) {
+          throw new Error('بنية بيانات Cloud Firestore غير مكتملة');
+        }
+
         setCloudRevision(revision);
         setLastCloudSyncAt(new Date().toLocaleTimeString('ar-YE'));
         setChunkInfo({
@@ -437,6 +905,8 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           chunkCount: count,
           totalChars: joined.length,
           revision,
+          activeVersionId,
+          checksum: expectedChecksum,
           originDeviceId,
           updatedAtIso
         });
@@ -444,6 +914,8 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         return {
           dataJson: joined,
           revision,
+          activeVersionId,
+          checksum: expectedChecksum,
           originDeviceId,
           updatedAtIso,
           chunkCount: count
@@ -451,6 +923,12 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
 
       if (typeof data.dataJson === 'string' && data.dataJson.length > 0) {
+        if (expectedChecksum) {
+          const actualChecksum = await computeSha256Hex(data.dataJson);
+          if (actualChecksum !== expectedChecksum) {
+            throw new Error('فشل التحقق من Checksum للبيانات المضمنة.');
+          }
+        }
         setCloudRevision(revision);
         setLastCloudSyncAt(new Date().toLocaleTimeString('ar-YE'));
         setChunkInfo({
@@ -458,12 +936,16 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           chunkCount: 1,
           totalChars: data.dataJson.length,
           revision,
+          activeVersionId,
+          checksum: expectedChecksum,
           originDeviceId,
           updatedAtIso
         });
         return {
           dataJson: data.dataJson,
           revision,
+          activeVersionId,
+          checksum: expectedChecksum,
           originDeviceId,
           updatedAtIso,
           chunkCount: 1
@@ -471,66 +953,144 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
 
       return null;
-    } catch (err) {
-      handleFirestoreError(err, OperationType.GET, statePath);
+    } catch (err: any) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setCloudError(msg);
+      throw err;
     } finally {
       setIsSyncing(false);
     }
-  }, [currentUser]);
+  }, [currentUser, sessionAuthorized]);
 
-  const subscribeToCloudStore = useCallback((
-    onRemoteManifest: (manifest: { revision: number; originDeviceId?: string; updatedAtIso?: string }) => void
-  ): (() => void) => {
-    const activeUser = auth.currentUser || currentUser;
-    if (!activeUser) {
-      setFirebaseRealtimeStatus('idle');
-      return () => {};
-    }
-
-    const statePath = 'store_state/main_backup';
-    const stateRef = doc(db, 'store_state', 'main_backup');
-
-    const unsub = onSnapshot(
-      stateRef,
-      (snap) => {
-        setFirebaseRealtimeStatus('connected');
-        if (!snap.exists()) return;
-        const data = snap.data();
-        const revision = Number(data.revision || 0);
-        const originDeviceId = data.originDeviceId as string | undefined;
-        const updatedAtIso = toIsoDate(data.updatedAt);
-
-        setCloudRevision(revision);
-        setChunkInfo({
-          storageMode: data.storageMode === 'chunked_v2' ? 'chunked_v2' : 'inline_v1',
-          chunkCount: Number(data.chunkCount || 0),
-          totalChars: Number(data.totalChars || 0),
-          revision,
-          originDeviceId,
-          updatedAtIso
-        });
-
-        onRemoteManifest({ revision, originDeviceId, updatedAtIso });
-      },
-      (error) => {
-        setFirebaseRealtimeStatus('disconnected');
-        try {
-          handleFirestoreError(error, OperationType.GET, statePath);
-        } catch (formatted) {
-          console.warn('Firestore realtime subscription notice:', formatted);
-        }
+  const subscribeToCloudStore = useCallback(
+    (onRemoteManifest: (manifest: CloudManifestEvent) => void): (() => void) => {
+      const activeUser = auth.currentUser || currentUser;
+      if (!activeUser || !sessionAuthorized || isLoggingOutRef.current) {
+        setFirebaseRealtimeStatus('idle');
+        return () => {};
       }
-    );
 
-    return () => {
-      unsub();
-      setFirebaseRealtimeStatus('idle');
-    };
-  }, [currentUser]);
+      const statePath = 'store_state/main_backup';
+      const stateRef = doc(db, 'store_state', 'main_backup');
+      let disposed = false;
+      let recoveryAttempted = false;
+      let innerUnsub: (() => void) | null = null;
+
+      const cleanup = () => {
+        if (disposed) return;
+        disposed = true;
+        activeUnsubsRef.current.delete(cleanup);
+        if (innerUnsub) {
+          try {
+            innerUnsub();
+          } catch {
+            // ignore
+          }
+          innerUnsub = null;
+        }
+        setFirebaseRealtimeStatus('idle');
+      };
+
+      activeUnsubsRef.current.add(cleanup);
+
+      const attachListener = () => {
+        if (disposed || isLoggingOutRef.current) return;
+        if (innerUnsub) {
+          try {
+            innerUnsub();
+          } catch {
+            // ignore
+          }
+          innerUnsub = null;
+        }
+
+        innerUnsub = onSnapshot(
+          stateRef,
+          { includeMetadataChanges: true },
+          (snap) => {
+            if (disposed || isLoggingOutRef.current) return;
+            if (snap.metadata.fromCache && typeof navigator !== 'undefined' && navigator.onLine === false) {
+              setFirebaseRealtimeStatus('disconnected');
+              return;
+            }
+            recoveryAttempted = false;
+            setFirebaseRealtimeStatus('connected');
+            setCloudError(null);
+            if (!snap.exists() || snap.metadata.fromCache) return;
+
+            const data = snap.data();
+            const revision = Number(data.revision || 0);
+            const activeVersionId = data.activeVersionId as string | undefined;
+            const checksum = data.checksum as string | undefined;
+            const originDeviceId = (data.originDeviceId || data.deviceId) as string | undefined;
+            const updatedAtIso = toIsoDate(data.updatedAt);
+            const chunkCount = Number(data.chunkCount || 0);
+
+            setCloudRevision(revision);
+            setChunkInfo({
+              storageMode: data.storageMode === 'chunked_v2' ? 'chunked_v2' : 'inline_v1',
+              chunkCount,
+              totalChars: Number(data.totalChars || 0),
+              revision,
+              activeVersionId,
+              checksum,
+              originDeviceId,
+              updatedAtIso
+            });
+
+            onRemoteManifest({
+              revision,
+              activeVersionId,
+              checksum,
+              originDeviceId,
+              updatedAtIso,
+              chunkCount
+            });
+          },
+          (error) => {
+            // Silently ignore errors triggered by intentional logout / component teardown
+            if (disposed || isLoggingOutRef.current) return;
+
+            if (isPermissionDeniedError(error) && !recoveryAttempted) {
+              recoveryAttempted = true;
+              void tryRecoverCloudSession().then((recovered) => {
+                if (disposed || isLoggingOutRef.current) return;
+                if (recovered) {
+                  attachListener();
+                  return;
+                }
+                setFirebaseRealtimeStatus('disconnected');
+                setCloudError(error?.message || 'انقطع البث الفوري مع Cloud Firestore');
+                try {
+                  handleFirestoreError(error, OperationType.GET, statePath);
+                } catch (formatted) {
+                  console.warn('Firestore realtime subscription notice:', formatted);
+                }
+              });
+              return;
+            }
+
+            setFirebaseRealtimeStatus('disconnected');
+            setCloudError(error?.message || 'انقطع البث الفوري مع Cloud Firestore');
+            try {
+              handleFirestoreError(error, OperationType.GET, statePath);
+            } catch (formatted) {
+              console.warn('Firestore realtime subscription notice:', formatted);
+            }
+          }
+        );
+      };
+
+      attachListener();
+
+      return cleanup;
+    },
+    [currentUser, sessionAuthorized, tryRecoverCloudSession]
+  );
 
   const getConnectedCloudDevices = useCallback(async (): Promise<DeviceSyncRecord[]> => {
     const activeUser = auth.currentUser || currentUser;
-    if (!activeUser) return [];
+    if (!activeUser || !sessionAuthorized) return [];
     const colPath = 'connected_devices';
     try {
       const colRef = collection(db, colPath);
@@ -557,15 +1117,18 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           latencyMs: typeof v.latencyMs === 'number' ? v.latencyMs : undefined
         });
       });
-      return list.sort((a, b) => new Date(b.lastSyncAt || 0).getTime() - new Date(a.lastSyncAt || 0).getTime());
+      return list.sort(
+        (a, b) => new Date(b.lastSyncAt || 0).getTime() - new Date(a.lastSyncAt || 0).getTime()
+      );
     } catch (err) {
       handleFirestoreError(err, OperationType.LIST, colPath);
+      return [];
     }
-  }, [currentUser]);
+  }, [currentUser, sessionAuthorized]);
 
   const getRecentCloudAuditLogs = useCallback(async (): Promise<CloudAuditEntry[]> => {
     const activeUser = auth.currentUser || currentUser;
-    if (!activeUser) return [];
+    if (!activeUser || !sessionAuthorized) return [];
     const colPath = 'cloud_audit_logs';
     try {
       const colRef = collection(db, colPath);
@@ -586,13 +1149,59 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       return logs;
     } catch (err) {
       handleFirestoreError(err, OperationType.LIST, colPath);
+      return [];
     }
-  }, [currentUser]);
+  }, [currentUser, sessionAuthorized]);
+
+  const recordSyncConflictInCloud = useCallback(
+    async (conflict: {
+      id: string;
+      table: string;
+      recordId: string | number;
+      recordLabel: string;
+      conflictType: 'concurrent_edit' | 'edit_vs_delete';
+      localDeviceId: string;
+      remoteDeviceId: string;
+      status: 'pending' | 'resolved';
+      resolution?: 'local' | 'remote' | 'merged';
+    }) => {
+      const activeUser = auth.currentUser || currentUser;
+      if (!activeUser || !sessionAuthorized) return;
+      const cid = sanitizeDocId(conflict.id);
+      const ref = doc(db, 'sync_conflicts', cid);
+      try {
+        const snap = await getDoc(ref);
+        const payload = {
+          id: cid,
+          userId: activeUser.uid,
+          table: conflict.table.slice(0, 64),
+          recordId: String(conflict.recordId).slice(0, 128),
+          recordLabel: conflict.recordLabel.slice(0, 256),
+          conflictType: conflict.conflictType,
+          localDeviceId: sanitizeDocId(conflict.localDeviceId),
+          remoteDeviceId: sanitizeDocId(conflict.remoteDeviceId),
+          status: conflict.status,
+          ...(conflict.resolution ? { resolution: conflict.resolution } : {}),
+          updatedAt: serverTimestamp()
+        };
+        if (snap.exists()) {
+          await updateDoc(ref, payload);
+        } else {
+          await setDoc(ref, { ...payload, createdAt: serverTimestamp() });
+        }
+      } catch (err) {
+        console.warn('Could not log conflict document:', err);
+      }
+    },
+    [currentUser, sessionAuthorized]
+  );
 
   return (
     <FirebaseContext.Provider
       value={{
         currentUser,
+        sessionAuthorized,
+        sessionRole,
         loading,
         isSyncing,
         lastCloudSyncAt,
@@ -600,6 +1209,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         chunkInfo,
         firebaseRealtimeStatus,
         authError,
+        cloudError,
         anonymousProviderDisabled,
         connectCloudWithPasswordSession,
         logout,
@@ -608,7 +1218,8 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         loadStoreFromCloud,
         subscribeToCloudStore,
         getConnectedCloudDevices,
-        getRecentCloudAuditLogs
+        getRecentCloudAuditLogs,
+        recordSyncConflictInCloud
       }}
     >
       {children}

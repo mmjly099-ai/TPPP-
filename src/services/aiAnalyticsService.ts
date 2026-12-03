@@ -6,6 +6,7 @@ import {
   num,
   SystemGroundTruthSnapshot
 } from './systemSnapshotBuilder';
+import { getAuthHeaders } from '../utils/authSession';
 
 export interface InsightItem {
   id: string;
@@ -315,7 +316,10 @@ export class AIAnalyticsService {
     try {
       const response = await fetch('/api/assistant/chat', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...getAuthHeaders()
+        },
         body: JSON.stringify({
           message: trimmed,
           history,

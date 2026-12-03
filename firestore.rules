@@ -29,8 +29,16 @@ service cloud.firestore {
       return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
-    function isValidShardId(id) {
+    function isValidLegacyShardId(id) {
       return isValidId(id) && id.matches('^main_backup_c_[0-9]+$');
+    }
+
+    function isValidVersionedShardId(id) {
+      return isValidId(id) && id.matches('^main_backup_v_[0-9]+_c_[0-9]+$');
+    }
+
+    function isValidShardId(id) {
+      return isValidLegacyShardId(id) || isValidVersionedShardId(id);
     }
 
     function incoming() {
@@ -39,6 +47,40 @@ service cloud.firestore {
 
     function existing() {
       return resource.data;
+    }
+
+    // Server-verified password unlock session gate (Raw Anonymous Auth alone is DENIED)
+    function isValidSessionProof(proof) {
+      return proof is string &&
+             proof.size() == 64 &&
+             hashing.sha256(proof.toUtf8()).toBase64() == '8JyMeBTBsLBEnczYWmFVqCTn3ksMcviZojufCdVEmT0=';
+    }
+
+    function hasActiveSessionDoc() {
+      return isSignedIn() &&
+             exists(/databases/$(database)/documents/store_sessions/$(request.auth.uid));
+    }
+
+    function sessionData() {
+      return get(/databases/$(database)/documents/store_sessions/$(request.auth.uid)).data;
+    }
+
+    function isAuthorizedSession() {
+      return hasActiveSessionDoc() &&
+             sessionData().uid == request.auth.uid &&
+             sessionData().revoked == false &&
+             sessionData().expiresAt > request.time &&
+             sessionData().role in ['owner', 'manager', 'accountant', 'cashier', 'viewer'];
+    }
+
+    function isOperatorSession() {
+      return isAuthorizedSession() &&
+             sessionData().role in ['owner', 'manager', 'accountant', 'cashier'];
+    }
+
+    function isFinancialEditorSession() {
+      return isAuthorizedSession() &&
+             sessionData().role in ['owner', 'manager', 'accountant'];
     }
 
     // 1. User Profiles (strictly isolated PII)
@@ -75,85 +117,141 @@ service cloud.firestore {
       allow delete: if isBootstrapAdmin() && isValidId(userId);
     }
 
-    // 2. Shared Store State Manifest (accessible to authenticated password-unlocked app sessions)
+    // 2. Server-Verified Store Sessions (requires SHA-256 verified proof issued by /api/auth/login)
+    match /store_sessions/{uid} {
+      function isValidStoreSession(data) {
+        return data.keys().hasAll(['uid', 'role', 'deviceId', 'sessionProof', 'revoked', 'issuedAt', 'expiresAt', 'updatedAt']) &&
+               data.keys().hasOnly(['uid', 'role', 'deviceId', 'sessionProof', 'revoked', 'issuedAt', 'expiresAt', 'updatedAt']) &&
+               data.uid is string && data.uid == request.auth.uid &&
+               data.role in ['owner', 'manager', 'accountant', 'cashier', 'viewer'] &&
+               data.deviceId is string && isValidId(data.deviceId) &&
+               isValidSessionProof(data.sessionProof) &&
+               data.revoked is bool &&
+               data.issuedAt is timestamp &&
+               data.expiresAt is timestamp &&
+               data.expiresAt > request.time &&
+               data.updatedAt is timestamp;
+      }
+
+      allow get: if isSignedIn() && request.auth.uid == uid;
+      allow list: if isSignedIn() && existing().uid == request.auth.uid;
+      allow create: if isSignedIn() &&
+                       request.auth.uid == uid &&
+                       isValidId(uid) &&
+                       isValidStoreSession(incoming()) &&
+                       incoming().revoked == false &&
+                       incoming().issuedAt == request.time &&
+                       incoming().updatedAt == request.time;
+      allow update: if isSignedIn() &&
+                       request.auth.uid == uid &&
+                       isValidId(uid) &&
+                       isValidStoreSession(incoming()) &&
+                       incoming().uid == existing().uid &&
+                       incoming().issuedAt == existing().issuedAt &&
+                       incoming().updatedAt == request.time;
+      allow delete: if isSignedIn() && request.auth.uid == uid;
+    }
+
+    // 3. Shared Store State Manifest (atomic pointer to active complete versioned shards)
     match /store_state/{stateId} {
       function isValidState(data) {
         return data.keys().hasAll(['id', 'userId', 'storageMode', 'chunkCount', 'totalChars', 'revision', 'createdAt', 'updatedAt']) &&
-               data.keys().hasOnly(['id', 'userId', 'version', 'storageMode', 'chunkCount', 'totalChars', 'revision', 'originDeviceId', 'dataJson', 'summary', 'createdAt', 'updatedAt']) &&
+               data.keys().hasOnly([
+                 'id', 'userId', 'version', 'activeVersionId', 'storageMode', 'chunkCount',
+                 'totalChars', 'revision', 'baseRevision', 'checksum', 'originDeviceId',
+                 'deviceId', 'schemaVersion', 'tombstonesCount', 'pendingConflictsCount',
+                 'dataJson', 'summary', 'createdAt', 'updatedAt'
+               ]) &&
                data.id is string && data.id == 'main_backup' &&
                data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128 &&
                data.userId == request.auth.uid &&
                data.storageMode in ['chunked_v2', 'inline_v1'] &&
-               data.chunkCount is int && data.chunkCount >= 0 && data.chunkCount <= 100 &&
+               data.chunkCount is int && data.chunkCount >= 0 && data.chunkCount <= 200 &&
                data.totalChars is int && data.totalChars >= 0 && data.totalChars <= 50000000 &&
                data.revision is int && data.revision >= 0 &&
                data.createdAt is timestamp &&
                data.updatedAt is timestamp &&
                (!('version' in data) || (data.version is string && data.version.size() <= 32)) &&
+               (!('activeVersionId' in data) || (data.activeVersionId is string && data.activeVersionId.size() <= 64)) &&
+               (!('baseRevision' in data) || (data.baseRevision is int && data.baseRevision >= 0)) &&
+               (!('checksum' in data) || (data.checksum is string && data.checksum.size() <= 128)) &&
                (!('originDeviceId' in data) || (data.originDeviceId is string && data.originDeviceId.size() <= 128)) &&
+               (!('deviceId' in data) || (data.deviceId is string && data.deviceId.size() <= 128)) &&
+               (!('schemaVersion' in data) || (data.schemaVersion is int && data.schemaVersion >= 1 && data.schemaVersion <= 100)) &&
+               (!('tombstonesCount' in data) || (data.tombstonesCount is int && data.tombstonesCount >= 0)) &&
+               (!('pendingConflictsCount' in data) || (data.pendingConflictsCount is int && data.pendingConflictsCount >= 0)) &&
                (!('dataJson' in data) || (data.dataJson is string && data.dataJson.size() <= 650000)) &&
                (!('summary' in data) || (data.summary is string && data.summary.size() <= 512));
       }
 
-      allow get: if isSignedIn() && stateId == 'main_backup';
-      allow list: if isSignedIn() && existing().userId == request.auth.uid;
-      allow create: if isSignedIn() &&
+      allow get: if isAuthorizedSession() && stateId == 'main_backup';
+      allow list: if false; // Always fetched by direct document ID 'main_backup'
+      allow create: if isOperatorSession() &&
                        stateId == 'main_backup' &&
                        isValidState(incoming()) &&
                        incoming().createdAt == request.time &&
                        incoming().updatedAt == request.time;
-      allow update: if isSignedIn() &&
+      allow update: if isOperatorSession() &&
                        stateId == 'main_backup' &&
                        isValidState(incoming()) &&
                        incoming().id == existing().id &&
                        incoming().createdAt == existing().createdAt &&
                        incoming().updatedAt == request.time &&
+                       incoming().revision >= existing().revision &&
                        incoming().diff(existing()).affectedKeys().hasOnly([
-                         'userId', 'version', 'storageMode', 'chunkCount', 'totalChars',
-                         'revision', 'originDeviceId', 'dataJson', 'summary', 'updatedAt'
+                         'userId', 'version', 'activeVersionId', 'storageMode', 'chunkCount',
+                         'totalChars', 'revision', 'baseRevision', 'checksum', 'originDeviceId',
+                         'deviceId', 'schemaVersion', 'tombstonesCount', 'pendingConflictsCount',
+                         'dataJson', 'summary', 'updatedAt'
                        ]);
       allow delete: if false;
     }
 
-    // 3. Store Payload Shards (< 1 MiB each)
+    // 4. Store Payload Shards (< 1 MiB each; immutable versioned shards staged before manifest commit)
     match /store_shards/{shardId} {
       function isValidStoreShard(data) {
         return data.keys().hasAll(['id', 'stateId', 'userId', 'shardIndex', 'chunkCount', 'revision', 'payload', 'createdAt', 'updatedAt']) &&
-               data.keys().hasOnly(['id', 'stateId', 'userId', 'shardIndex', 'chunkCount', 'revision', 'payload', 'createdAt', 'updatedAt']) &&
-               data.id is string && isValidShardId(data.id) &&
+               data.keys().hasOnly([
+                 'id', 'stateId', 'userId', 'versionId', 'shardIndex', 'chunkCount',
+                 'revision', 'checksum', 'payload', 'createdAt', 'updatedAt'
+               ]) &&
+               data.id is string && data.id == shardId && isValidShardId(data.id) &&
                data.stateId is string && data.stateId == 'main_backup' &&
                data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128 &&
                data.userId == request.auth.uid &&
-               data.shardIndex is int && data.shardIndex >= 0 && data.shardIndex <= 100 &&
-               data.chunkCount is int && data.chunkCount >= 1 && data.chunkCount <= 100 &&
+               data.shardIndex is int && data.shardIndex >= 0 && data.shardIndex <= 200 &&
+               data.chunkCount is int && data.chunkCount >= 1 && data.chunkCount <= 200 &&
                data.revision is int && data.revision >= 0 &&
                data.payload is string && data.payload.size() > 0 && data.payload.size() <= 650000 &&
                data.createdAt is timestamp &&
-               data.updatedAt is timestamp;
+               data.updatedAt is timestamp &&
+               (!('versionId' in data) || (data.versionId is string && data.versionId.size() <= 64)) &&
+               (!('checksum' in data) || (data.checksum is string && data.checksum.size() <= 128));
       }
 
-      allow get: if isSignedIn() && isValidShardId(shardId);
-      allow list: if isSignedIn() && existing().userId == request.auth.uid;
-      allow create: if isSignedIn() &&
+      allow get: if isAuthorizedSession() && isValidShardId(shardId);
+      allow list: if false; // Shards are read deterministically by manifest chunk index
+      allow create: if isOperatorSession() &&
                        isValidShardId(shardId) &&
                        isValidStoreShard(incoming()) &&
                        incoming().createdAt == request.time &&
                        incoming().updatedAt == request.time &&
-                       existsAfter(/databases/$(database)/documents/store_state/main_backup);
-      allow update: if isSignedIn() &&
-                       isValidShardId(shardId) &&
+                       (exists(/databases/$(database)/documents/store_state/main_backup) ||
+                        existsAfter(/databases/$(database)/documents/store_state/main_backup));
+      allow update: if isOperatorSession() &&
+                       isValidLegacyShardId(shardId) &&
                        isValidStoreShard(incoming()) &&
                        incoming().id == existing().id &&
                        incoming().stateId == existing().stateId &&
                        incoming().createdAt == existing().createdAt &&
                        incoming().updatedAt == request.time &&
                        incoming().diff(existing()).affectedKeys().hasOnly([
-                         'userId', 'shardIndex', 'chunkCount', 'revision', 'payload', 'updatedAt'
+                         'userId', 'versionId', 'shardIndex', 'chunkCount', 'revision', 'checksum', 'payload', 'updatedAt'
                        ]);
-      allow delete: if isSignedIn() && isValidShardId(shardId);
+      allow delete: if isFinancialEditorSession() && isValidVersionedShardId(shardId);
     }
 
-    // 4. Connected Devices Telemetry
+    // 5. Connected Devices Telemetry
     match /connected_devices/{deviceId} {
       function isValidConnectedDevice(data) {
         return data.keys().hasAll(['deviceId', 'userId', 'deviceName', 'deviceType', 'browser', 'os', 'syncType', 'syncStatus', 'createdAt', 'updatedAt']) &&
@@ -171,7 +269,7 @@ service cloud.firestore {
                data.browser is string && data.browser.size() <= 128 &&
                data.os is string && data.os.size() <= 128 &&
                data.syncType in ['firebase_push', 'firebase_pull', 'pull', 'push'] &&
-               data.syncStatus in ['success', 'failed', 'pending'] &&
+               data.syncStatus in ['success', 'failed', 'pending', 'conflict'] &&
                data.createdAt is timestamp &&
                data.updatedAt is timestamp &&
                (!('customersCount' in data) || (data.customersCount is int && data.customersCount >= 0)) &&
@@ -182,14 +280,14 @@ service cloud.firestore {
                (!('lastSyncIso' in data) || (data.lastSyncIso is string && data.lastSyncIso.size() <= 64));
       }
 
-      allow get: if isSignedIn() && isValidId(deviceId);
+      allow get: if isAuthorizedSession() && isValidId(deviceId);
       allow list: if isSignedIn() && existing().userId == request.auth.uid;
-      allow create: if isSignedIn() &&
+      allow create: if isAuthorizedSession() &&
                        isValidId(deviceId) &&
                        isValidConnectedDevice(incoming()) &&
                        incoming().createdAt == request.time &&
                        incoming().updatedAt == request.time;
-      allow update: if isSignedIn() &&
+      allow update: if isAuthorizedSession() &&
                        isValidId(deviceId) &&
                        isValidConnectedDevice(incoming()) &&
                        incoming().deviceId == existing().deviceId &&
@@ -200,10 +298,48 @@ service cloud.firestore {
                          'syncType', 'syncStatus', 'customersCount', 'ordersCount',
                          'expensesCount', 'journalEntriesCount', 'latencyMs', 'lastSyncIso', 'updatedAt'
                        ]);
-      allow delete: if isSignedIn() && isValidId(deviceId) && existing().userId == request.auth.uid;
+      allow delete: if isAuthorizedSession() && isValidId(deviceId) && existing().userId == request.auth.uid;
     }
 
-    // 5. Immutable Cloud Audit Logs
+    // 6. Sync Conflicts Log (safe multi-device conflict tracking)
+    match /sync_conflicts/{conflictId} {
+      function isValidSyncConflict(data) {
+        return data.keys().hasAll(['id', 'userId', 'table', 'recordId', 'conflictType', 'status', 'createdAt', 'updatedAt']) &&
+               data.keys().hasOnly([
+                 'id', 'userId', 'table', 'recordId', 'recordLabel', 'conflictType',
+                 'localDeviceId', 'remoteDeviceId', 'status', 'resolution', 'createdAt', 'updatedAt'
+               ]) &&
+               data.id is string && isValidId(data.id) &&
+               data.userId is string && data.userId == request.auth.uid &&
+               data.table is string && data.table.size() <= 64 &&
+               data.recordId is string && data.recordId.size() <= 128 &&
+               data.conflictType in ['concurrent_edit', 'edit_vs_delete'] &&
+               data.status in ['pending', 'resolved'] &&
+               data.createdAt is timestamp &&
+               data.updatedAt is timestamp &&
+               (!('recordLabel' in data) || (data.recordLabel is string && data.recordLabel.size() <= 256)) &&
+               (!('localDeviceId' in data) || (data.localDeviceId is string && data.localDeviceId.size() <= 128)) &&
+               (!('remoteDeviceId' in data) || (data.remoteDeviceId is string && data.remoteDeviceId.size() <= 128)) &&
+               (!('resolution' in data) || data.resolution in ['local', 'remote', 'merged']);
+      }
+
+      allow get: if isAuthorizedSession() && isValidId(conflictId);
+      allow list: if isSignedIn() && existing().userId == request.auth.uid;
+      allow create: if isOperatorSession() &&
+                       isValidId(conflictId) &&
+                       isValidSyncConflict(incoming()) &&
+                       incoming().createdAt == request.time &&
+                       incoming().updatedAt == request.time;
+      allow update: if isOperatorSession() &&
+                       isValidId(conflictId) &&
+                       isValidSyncConflict(incoming()) &&
+                       incoming().id == existing().id &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().updatedAt == request.time;
+      allow delete: if isFinancialEditorSession() && isValidId(conflictId);
+    }
+
+    // 7. Immutable Cloud Audit Logs
     match /cloud_audit_logs/{logId} {
       function isValidAuditLog(data) {
         return data.keys().hasAll(['id', 'userId', 'action', 'details', 'createdAt']) &&
@@ -217,9 +353,9 @@ service cloud.firestore {
                (!('entityType' in data) || (data.entityType is string && data.entityType.size() <= 64));
       }
 
-      allow get: if isSignedIn() && isValidId(logId) && existing().userId == request.auth.uid;
+      allow get: if isAuthorizedSession() && isValidId(logId) && existing().userId == request.auth.uid;
       allow list: if isSignedIn() && existing().userId == request.auth.uid;
-      allow create: if isSignedIn() &&
+      allow create: if isAuthorizedSession() &&
                        isValidId(logId) &&
                        isValidAuditLog(incoming()) &&
                        incoming().createdAt == request.time;

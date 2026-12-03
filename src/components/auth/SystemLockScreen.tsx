@@ -1,9 +1,9 @@
-import React, { useState } from 'react';
-import { Lock, KeyRound, Eye, EyeOff, ShieldCheck, ArrowLeft, Store, Smartphone, RefreshCw, AlertCircle } from 'lucide-react';
+import React, { useState, useEffect } from 'react';
+import { Lock, KeyRound, Eye, EyeOff, ShieldCheck, Smartphone, RefreshCw, AlertCircle, UserCheck } from 'lucide-react';
 import { PWAInstallButton } from '../common/PWAInstallButton';
-
-import { useStore } from '../../context/StoreContext';
 import { useFirebase } from '../../firebase/FirebaseContext';
+import { setAuthSession } from '../../utils/authSession';
+import { SyncAuthRole } from '../../types';
 import topStoreLogo from '../../assets/logo';
 
 interface SystemLockScreenProps {
@@ -11,59 +11,81 @@ interface SystemLockScreenProps {
   syncTime?: string | null;
 }
 
-export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock, syncTime }) => {
-  const { syncWithServer } = useStore();
-  const { connectCloudWithPasswordSession } = useFirebase();
+export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) => {
+  const { connectCloudWithPasswordSession, authError } = useFirebase();
   const [password, setPassword] = useState('');
+  const [selectedRole, setSelectedRole] = useState<SyncAuthRole>('owner');
   const [showPassword, setShowPassword] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (authError) {
+      setErrorMsg(authError);
+    }
+  }, [authError]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg('');
     setIsSubmitting(true);
 
-    const trimmed = password.trim().toLowerCase();
+    const trimmed = password.trim();
+    if (!trimmed) {
+      setIsSubmitting(false);
+      setErrorMsg('يرجى إدخال كلمة مرور النظام.');
+      return;
+    }
 
-    // Verify password locally and with server
-    let isValid = trimmed === 'masnaamasnaa';
     try {
       const res = await fetch('/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: trimmed })
+        body: JSON.stringify({ password: trimmed, role: selectedRole })
       });
-      if (res.ok) {
-        isValid = true;
-      }
-    } catch {
-      // offline fallback to default password
-    }
 
-    if (isValid) {
+      const json = await res.json().catch(() => null);
+
+      if (!res.ok || !json?.success || !json?.token || !json?.firebaseProof) {
+        setIsSubmitting(false);
+        setErrorMsg(json?.message || 'كلمة المرور غير صحيحة أو تعذر التحقق من الخادم.');
+        return;
+      }
+
+      // Store Bearer token & Firebase proof strictly in JS memory (never localStorage/sessionStorage)
       try {
         localStorage.removeItem('topstore_auth_session');
-        sessionStorage.setItem('topstore_session_auth', 'authenticated_masnaamasnaa');
-      } catch (err) {
-        console.warn('Session auth note:', err);
-      }
-
-      // Activate Firebase cloud session via password unlock and pull freshest data
-      try {
-        await Promise.allSettled([
-          connectCloudWithPasswordSession(),
-          syncWithServer()
-        ]);
+        sessionStorage.removeItem('topstore_session_auth');
       } catch {}
 
-      setTimeout(() => {
+      setAuthSession({
+        token: json.token,
+        role: json.role || selectedRole,
+        firebaseProof: json.firebaseProof,
+        issuedAtMs: Number(json.issuedAtMs || Date.now()),
+        expiresAtMs: Number(json.expiresAtMs || Date.now() + 24 * 60 * 60 * 1000)
+      });
+
+      // Establish Firebase Auth & verified store_sessions/{uid} gate before unlocking
+      const cloudConnected = await connectCloudWithPasswordSession(
+        json.firebaseProof,
+        json.role || selectedRole
+      );
+
+      if (!cloudConnected) {
         setIsSubmitting(false);
-        onUnlock();
-      }, 100);
-    } else {
+        setErrorMsg(
+          authError ||
+            'تعذر تأسيس جلسة المزامنة مع Cloud Firestore. تأكد من الاتصال بالإنترنت ثم أعد المحاولة.'
+        );
+        return;
+      }
+
       setIsSubmitting(false);
-      setErrorMsg('كلمة المرور غير صحيحة! يرجى إدخال كلمة المرور المعتمدة للنظام.');
+      onUnlock();
+    } catch {
+      setIsSubmitting(false);
+      setErrorMsg('تعذر الاتصال بخادم التحقق الأمني. تأكد من الاتصال بالإنترنت وأعد المحاولة.');
     }
   };
 
@@ -73,13 +95,9 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock, sy
       dir="rtl"
     >
       <div className="w-full max-w-md bg-white rounded-3xl shadow-2xl overflow-hidden border border-amber-500/20 relative my-auto">
-        
-        {/* Decorative Top Accent */}
         <div className="h-2 bg-gradient-to-r from-amber-500 via-amber-400 to-amber-600" />
 
         <div className="p-6 sm:p-8 space-y-5">
-          
-          {/* Logo & Header */}
           <div className="text-center space-y-2">
             <div className="w-20 h-20 rounded-2xl bg-white p-1 border-2 border-amber-500 shadow-xl mx-auto overflow-hidden flex items-center justify-center">
               <img
@@ -97,7 +115,6 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock, sy
             </p>
           </div>
 
-          {/* Sync & Device Cloud Badge + Install App Button */}
           <div className="p-3 bg-amber-50/80 border border-amber-200/70 rounded-2xl flex items-center justify-between gap-2">
             <div className="flex items-center gap-2.5 min-w-0">
               <div className="w-8 h-8 rounded-xl bg-amber-100 text-amber-800 flex items-center justify-center shrink-0">
@@ -105,24 +122,45 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock, sy
               </div>
               <div className="text-right min-w-0">
                 <div className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
-                  <span>تزامن سحابي فوري</span>
+                  <span>تزامن سحابي فوري موحد</span>
                   <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
                 </div>
                 <p className="text-[11px] text-slate-500 truncate">
-                  متوافق مع كافة الهواتف والأجهزة
+                  Cloud Firestore هو المصدر الرئيسي لكافة الأجهزة
                 </p>
               </div>
             </div>
             <PWAInstallButton />
           </div>
 
-          {/* Form */}
           <form onSubmit={handleSubmit} className="space-y-4">
-            
+            <div className="space-y-1.5">
+              <label className="text-xs font-bold text-slate-700 flex items-center justify-between">
+                <span>دور المستخدم / الصلاحية</span>
+                <span className="text-[11px] text-slate-400 font-normal">مربوط بصلاحيات السحابة</span>
+              </label>
+              <div className="relative">
+                <div className="absolute right-3.5 top-3 text-slate-400">
+                  <UserCheck className="w-4 h-4" />
+                </div>
+                <select
+                  value={selectedRole}
+                  onChange={(e) => setSelectedRole(e.target.value as SyncAuthRole)}
+                  className="w-full pr-10 pl-4 py-2.5 text-xs font-bold rounded-xl border border-slate-200 bg-slate-50/50 focus:bg-white focus:border-amber-500 text-slate-800"
+                >
+                  <option value="owner">المالك / المدير العام (صلاحية كاملة)</option>
+                  <option value="accountant">محاسب (القيود والمالية والتسويات)</option>
+                  <option value="manager">مدير تشغيل (الطلبات والشحنات والعملاء)</option>
+                  <option value="cashier">أمين صندوق (سندات القبض والمصاريف)</option>
+                  <option value="viewer">مشاهد فقط (استعراض بدون تعديل)</option>
+                </select>
+              </div>
+            </div>
+
             <div className="space-y-1.5">
               <label className="text-xs font-bold text-slate-700 flex items-center justify-between">
                 <span>كلمة مرور النظام</span>
-                <span className="text-[11px] text-slate-400 font-normal">مطلوبة لدخول البرنامج</span>
+                <span className="text-[11px] text-slate-400 font-normal">يتم التحقق عبر الخادم المشفر</span>
               </label>
 
               <div className="relative">
@@ -139,7 +177,7 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock, sy
                   autoComplete="current-password"
                   placeholder="أدخل كلمة المرور..."
                   value={password}
-                  onChange={e => {
+                  onChange={(e) => {
                     setPassword(e.target.value);
                     if (errorMsg) setErrorMsg('');
                   }}
@@ -168,18 +206,16 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock, sy
               )}
             </div>
 
-            {/* Multi-Device Security Notice */}
             <div className="p-3 bg-amber-50/70 border border-amber-200/60 rounded-xl flex items-start gap-2.5 text-xs text-amber-950">
               <Lock className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
               <div className="leading-relaxed">
-                <span className="font-bold block text-slate-800">حماية مشددة على كافة الهواتف واللابتوبات</span>
+                <span className="font-bold block text-slate-800">حماية وتفويض سحابي متكامل</span>
                 <span className="text-[11px] text-slate-600">
-                  يتطلب النظام إدخال كلمة المرور في كل تسجيل دخول لحماية البيانات والمزامنة الفورية.
+                  يتم التحقق من كلمة المرور على الخادم وإصدار تفويض جلسة موثوق لقاعدة Cloud Firestore بدون تخزين كلمات مرور في المتصفح.
                 </span>
               </div>
             </div>
 
-            {/* Submit Button */}
             <button
               type="submit"
               disabled={isSubmitting}
@@ -188,7 +224,7 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock, sy
               {isSubmitting ? (
                 <>
                   <RefreshCw className="w-4 h-4 animate-spin" />
-                  <span>جارٍ التحقق والمزامنة...</span>
+                  <span>جارٍ التحقق السحابي والمزامنة...</span>
                 </>
               ) : (
                 <>
@@ -199,13 +235,11 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock, sy
             </button>
           </form>
 
-          {/* Footer Note */}
           <div className="pt-2 border-t border-slate-100 text-center">
             <p className="text-[11px] text-slate-400">
               نظام محمي ومشفر • متجر توب ستور اليمن
             </p>
           </div>
-
         </div>
       </div>
     </div>

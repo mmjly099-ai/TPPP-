@@ -24,6 +24,7 @@ import { WorkersView } from './components/WorkersView';
 import { FirebaseMonitorView } from './components/FirebaseMonitorView';
 import { SystemLockScreen } from './components/auth/SystemLockScreen';
 import { OfflineIndicator } from './components/common/OfflineIndicator';
+import { getAuthHeaders } from './utils/authSession';
 
 // Modals
 import { NewOrderModal } from './components/modals/NewOrderModal';
@@ -49,18 +50,21 @@ import { MobileAllSectionsSheet } from './components/mobile/MobileAllSectionsShe
 import { Customer, Order, Payment } from './types';
 
 const MainApp: React.FC = () => {
-  const { notification, lastSyncTime } = useStore();
-  const { currentUser, connectCloudWithPasswordSession, logout: logoutFirebase } = useFirebase();
+  const {
+    data,
+    notification,
+    lastSyncTime,
+    hasInitializedFromCloud,
+    syncStatus,
+    syncError,
+    forceSyncNow
+  } = useStore();
+  const { logout: logoutFirebase, sessionAuthorized } = useFirebase();
   const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
+  const [allowVerifiedOfflineView, setAllowVerifiedOfflineView] = useState(false);
 
-  // System password lock state (masnaamasnaa) - Requires password on every login/visit
+  // System password lock state - Verified server-side on every login/visit
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
-
-  useEffect(() => {
-    if (isAuthenticated && !currentUser) {
-      void connectCloudWithPasswordSession();
-    }
-  }, [isAuthenticated, currentUser, connectCloudWithPasswordSession]);
 
   const handleLogout = () => {
     try {
@@ -69,7 +73,9 @@ const MainApp: React.FC = () => {
     } catch (e) {
       console.warn('Error clearing auth session', e);
     }
+    void fetch('/api/auth/logout', { method: 'POST', headers: getAuthHeaders() }).catch(() => {});
     void logoutFirebase();
+    setAllowVerifiedOfflineView(false);
     setIsAuthenticated(false);
   };
 
@@ -177,6 +183,66 @@ const MainApp: React.FC = () => {
         onUnlock={() => setIsAuthenticated(true)}
         syncTime={lastSyncTime}
       />
+    );
+  }
+
+  // Mandatory Cloud Firestore Hydration Gate:
+  // Never display stale/empty local data while Cloud Firestore latest revision is loading.
+  const hasVerifiedCloudCache = Number(data?.cloudRevision || 0) > 0;
+  if (!hasInitializedFromCloud && !allowVerifiedOfflineView) {
+    const failedLoad = syncStatus === 'error' || syncStatus === 'offline' || !sessionAuthorized;
+    return (
+      <div
+        className="fixed inset-0 z-50 bg-gradient-to-br from-slate-900 via-slate-800 to-amber-950 flex items-center justify-center p-4"
+        dir="rtl"
+      >
+        <div className="w-full max-w-md bg-white rounded-3xl shadow-2xl p-7 text-center space-y-4 border border-amber-500/20">
+          <div className="w-14 h-14 mx-auto rounded-2xl bg-amber-50 border border-amber-200 flex items-center justify-center">
+            <div
+              className={`w-7 h-7 rounded-full border-3 border-amber-500 border-t-transparent ${
+                failedLoad ? '' : 'animate-spin'
+              }`}
+            />
+          </div>
+          <h2 className="text-lg font-black text-slate-900">
+            {failedLoad
+              ? 'تعذر جلب النسخة المحدثة من Cloud Firestore'
+              : 'جارٍ تحميل أحدث البيانات من Cloud Firestore...'}
+          </h2>
+          <p className="text-xs text-slate-600 leading-relaxed">
+            {failedLoad
+              ? syncError || 'يرجى التحقق من اتصال الإنترنت ثم إعادة المحاولة لضمان العمل على أحدث نسخة.'
+              : 'يتم الآن جلب ومطابقة كافة الأجزاء السحابية المحدثة والتحقق من Checksum قبل فتح لوحة التحكم.'}
+          </p>
+          <div className="flex flex-col gap-2 pt-2">
+            {failedLoad && (
+              <button
+                type="button"
+                onClick={() => void forceSyncNow()}
+                className="w-full py-2.5 px-4 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold cursor-pointer"
+              >
+                إعادة محاولة المزامنة الآن
+              </button>
+            )}
+            {failedLoad && hasVerifiedCloudCache && (
+              <button
+                type="button"
+                onClick={() => setAllowVerifiedOfflineView(true)}
+                className="w-full py-2.5 px-4 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold cursor-pointer"
+              >
+                الدخول بالنسخة السحابية المحفوظة محلياً (إصدار {data.cloudRevision})
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="w-full py-2 px-4 rounded-xl text-slate-500 hover:text-slate-700 text-xs font-bold cursor-pointer"
+            >
+              تسجيل الخروج
+            </button>
+          </div>
+        </div>
+      </div>
     );
   }
 

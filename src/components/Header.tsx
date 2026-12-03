@@ -45,17 +45,91 @@ export const Header: React.FC<HeaderProps> = ({
   onNavigate,
   onLock
 }) => {
-  const { settings, totalCashAndBanks, totalCustomerDebts, isSyncing, lastSyncTime, syncWithServer, data: storeData, showNotification } = useStore();
-  const { currentUser, isSyncing: isFirebaseSyncing, saveStoreToCloud, connectCloudWithPasswordSession } = useFirebase();
+  const {
+    settings,
+    totalCashAndBanks,
+    totalCustomerDebts,
+    isSyncing,
+    lastSyncTime,
+    forceSyncNow,
+    syncStatus,
+    syncConflicts,
+    pendingSyncCount,
+    showNotification
+  } = useStore();
+  const {
+    currentUser,
+    sessionAuthorized,
+    isSyncing: isFirebaseSyncing,
+    lastCloudSyncAt,
+    connectCloudWithPasswordSession
+  } = useFirebase();
 
   const storeName = settings.storeName || 'TOP STORE – توب ستور';
   const businessName = settings.businessName || 'وسيط شراء وتسوق إلكتروني';
   const phone = settings.phone || '772791991';
   const address = settings.address || 'صنعاء ـ عصر ـ جوار جامعة سبأ';
 
+  const getSyncStatusMeta = () => {
+    if (syncConflicts.length > 0 || syncStatus === 'conflict') {
+      return {
+        label: `تعارض (${syncConflicts.length})`,
+        shortLabel: 'تعارض',
+        bg: 'bg-rose-50 text-rose-700 border-rose-300',
+        dot: 'bg-rose-500'
+      };
+    }
+    switch (syncStatus) {
+      case 'offline':
+        return {
+          label: 'لا يوجد اتصال بالإنترنت',
+          shortLabel: 'دون اتصال',
+          bg: 'bg-slate-100 text-slate-700 border-slate-300',
+          dot: 'bg-slate-500'
+        };
+      case 'loading':
+        return {
+          label: 'جارٍ تحميل البيانات...',
+          shortLabel: 'تحميل...',
+          bg: 'bg-blue-50 text-blue-700 border-blue-200',
+          dot: 'bg-blue-500'
+        };
+      case 'syncing':
+        return {
+          label: 'جارٍ مزامنة التغييرات...',
+          shortLabel: 'مزامنة...',
+          bg: 'bg-amber-50 text-amber-800 border-amber-300',
+          dot: 'bg-amber-500'
+        };
+      case 'error':
+        return {
+          label: 'فشل الحفظ السحابي',
+          shortLabel: 'خطأ حفظ',
+          bg: 'bg-rose-50 text-rose-700 border-rose-300',
+          dot: 'bg-rose-600'
+        };
+      case 'synced':
+        return {
+          label: 'تمت المزامنة بنجاح',
+          shortLabel: 'متزامن',
+          bg: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+          dot: 'bg-emerald-500'
+        };
+      default:
+        return {
+          label: 'متصل بالسحابة',
+          shortLabel: 'متصل',
+          bg: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+          dot: 'bg-emerald-500'
+        };
+    }
+  };
+
+  const syncMeta = getSyncStatusMeta();
+
   const handleInstantCloudPush = async () => {
     try {
-      let ok = !!currentUser;
+      let ok = !!(currentUser && sessionAuthorized);
       if (!ok) {
         ok = await connectCloudWithPasswordSession();
       }
@@ -64,8 +138,7 @@ export const Header: React.FC<HeaderProps> = ({
         showNotification('يرجى مراجعة إعدادات المزامنة السحابية في شاشة مراقبة Firebase', 'warning');
         return;
       }
-      await saveStoreToCloud(JSON.stringify(storeData), 'نسخة سحابية فورية من زر الشريط');
-      showNotification('تمت المزامنة السحابية إلى Firebase Firestore بنجاح', 'success');
+      await forceSyncNow();
     } catch (e: any) {
       showNotification('فشلت المزامنة السحابية: ' + (e?.message || ''), 'error');
     }
@@ -88,6 +161,9 @@ export const Header: React.FC<HeaderProps> = ({
               <div className="flex items-center gap-1.5 mt-0.5">
                 <span className="text-[10px] text-emerald-700 font-bold bg-emerald-50 border border-emerald-200/70 px-1.5 py-0.2 rounded font-mono">
                   سيولة: {(totalCashAndBanks / 1000).toFixed(0)}k ر.ي
+                </span>
+                <span className={`text-[10px] font-bold px-1.5 py-0.2 rounded border ${syncMeta.bg}`}>
+                  {syncMeta.shortLabel}
                 </span>
               </div>
             </div>
@@ -132,26 +208,25 @@ export const Header: React.FC<HeaderProps> = ({
 
             <button
               onClick={() => {
-                void syncWithServer();
                 void handleInstantCloudPush();
               }}
-              className={`w-8 h-8 rounded-lg flex items-center justify-center border transition-colors cursor-pointer ${
-                isSyncing || isFirebaseSyncing
-                  ? 'bg-amber-100 text-amber-800 border-amber-300'
-                  : 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
-              }`}
-              title={lastSyncTime ? `متزامن (${lastSyncTime}) - انقر للتحديث` : 'مزامنة فورية مع السحابة'}
+              className={`w-8 h-8 rounded-lg flex items-center justify-center border transition-colors cursor-pointer ${syncMeta.bg}`}
+              title={`${syncMeta.label}${lastCloudSyncAt || lastSyncTime ? ` (${lastCloudSyncAt || lastSyncTime})` : ''}${pendingSyncCount > 0 ? ` • معلق: ${pendingSyncCount}` : ''}`}
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${isSyncing || isFirebaseSyncing ? 'animate-spin text-amber-600' : ''}`} />
+              <RefreshCw className={`w-3.5 h-3.5 ${isSyncing || isFirebaseSyncing ? 'animate-spin' : ''}`} />
             </button>
 
             {onNavigate && (
               <button
                 onClick={() => onNavigate('firebase-monitor')}
-                className="w-8 h-8 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 flex items-center justify-center hover:bg-emerald-100 transition-colors cursor-pointer"
+                className={`w-8 h-8 rounded-lg border flex items-center justify-center transition-colors cursor-pointer ${
+                  syncConflicts.length > 0
+                    ? 'bg-rose-50 text-rose-700 border-rose-300 animate-pulse'
+                    : 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
+                }`}
                 title="مراقبة ومزامنة Firebase Firestore"
               >
-                <Activity className="w-3.5 h-3.5 text-emerald-600" />
+                <Activity className="w-3.5 h-3.5" />
               </button>
             )}
 
@@ -293,37 +368,33 @@ export const Header: React.FC<HeaderProps> = ({
             )}
 
             {/* Cloud Sync & Firebase Monitor Status Button */}
-            <div className="inline-flex items-center rounded-lg border border-emerald-200 bg-emerald-50 p-0.5 shadow-2xs">
-              <button
-                onClick={() => void syncWithServer()}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-bold text-emerald-800 hover:bg-emerald-100 rounded-md transition-colors cursor-pointer"
-                title="مزامنة فورية لكافة الأجهزة"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin text-amber-600' : 'text-emerald-600'}`} />
-                <span className="hidden lg:inline">{isSyncing ? 'جارٍ التزامن...' : 'متزامن'}</span>
-                {lastSyncTime && !isSyncing && (
-                  <span className="font-mono text-[10px] text-emerald-600 hidden xl:inline">({lastSyncTime})</span>
-                )}
-              </button>
-
+            <div className={`inline-flex items-center rounded-lg border p-0.5 shadow-2xs ${syncMeta.bg}`}>
               <button
                 onClick={() => void handleInstantCloudPush()}
-                disabled={isFirebaseSyncing}
-                className="inline-flex items-center gap-1 px-2 py-1 text-xs font-bold text-orange-700 hover:bg-orange-100 rounded-md transition-colors cursor-pointer border-r border-emerald-200/80"
-                title={currentUser ? 'رفع وحفظ فوري في Firebase Firestore' : 'تفعيل ورفع إلى Firebase Firestore'}
+                disabled={isSyncing || isFirebaseSyncing}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-bold hover:opacity-90 rounded-md transition-colors cursor-pointer"
+                title={`${syncMeta.label}${lastCloudSyncAt || lastSyncTime ? ` • آخر مزامنة: ${lastCloudSyncAt || lastSyncTime}` : ''}`}
               >
-                <Cloud className={`w-3.5 h-3.5 ${isFirebaseSyncing ? 'animate-pulse text-amber-500' : currentUser ? 'text-orange-600' : 'text-slate-400'}`} />
-                <span className="hidden 2xl:inline">{currentUser ? 'حفظ سحابي' : 'تفعيل السحابة'}</span>
+                <span className={`w-2 h-2 rounded-full ${syncMeta.dot}`} />
+                <RefreshCw className={`w-3.5 h-3.5 ${isSyncing || isFirebaseSyncing ? 'animate-spin' : ''}`} />
+                <span className="hidden lg:inline">{syncMeta.label}</span>
+                {(lastCloudSyncAt || lastSyncTime) && !isSyncing && !isFirebaseSyncing && (
+                  <span className="font-mono text-[10px] opacity-80 hidden xl:inline">
+                    ({lastCloudSyncAt || lastSyncTime})
+                  </span>
+                )}
               </button>
 
               {onNavigate && (
                 <button
                   onClick={() => onNavigate('firebase-monitor')}
-                  className="inline-flex items-center gap-1 px-2 py-1 text-xs font-bold text-emerald-700 hover:bg-emerald-200/60 rounded-md transition-colors cursor-pointer border-r border-emerald-200/80"
-                  title="فتح وحدة مراقبة المزامنة و Firebase Firestore وفحص أجهزة اللابتوب والهاتف"
+                  className="inline-flex items-center gap-1 px-2 py-1 text-xs font-bold hover:bg-black/5 rounded-md transition-colors cursor-pointer border-r border-current/20"
+                  title="فتح شاشة مراقبة المزامنة و Cloud Firestore ومعالجة التعارضات"
                 >
-                  <Activity className="w-3.5 h-3.5 text-emerald-600" />
-                  <span className="hidden 2xl:inline">مراقبة Firebase</span>
+                  <Cloud className="w-3.5 h-3.5" />
+                  <span className="hidden 2xl:inline">
+                    {syncConflicts.length > 0 ? `تعارضات (${syncConflicts.length})` : 'مراقبة Firebase'}
+                  </span>
                 </button>
               )}
             </div>

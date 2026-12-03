@@ -5,270 +5,133 @@
       "description": "User profile and access control data",
       "type": "object",
       "properties": {
-        "uid": {
-          "type": "string",
-          "description": "User Firebase Auth UID",
-          "maxLength": 128
-        },
-        "email": {
-          "type": "string",
-          "format": "email",
-          "description": "User email address",
-          "maxLength": 256
-        },
-        "displayName": {
-          "type": "string",
-          "description": "User display name",
-          "maxLength": 128
-        },
-        "photoURL": {
-          "type": "string",
-          "description": "Profile picture URL",
-          "maxLength": 1024
-        },
-        "role": {
-          "type": "string",
-          "description": "User system role",
-          "enum": ["admin", "accountant", "cashier", "viewer"],
-          "maxLength": 32
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time",
-          "description": "Account creation server timestamp"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time",
-          "description": "Profile last update server timestamp"
-        }
+        "uid": { "type": "string", "description": "User Firebase Auth UID", "maxLength": 128 },
+        "email": { "type": "string", "format": "email", "description": "User email address", "maxLength": 256 },
+        "displayName": { "type": "string", "description": "User display name", "maxLength": 128 },
+        "photoURL": { "type": "string", "description": "Profile picture URL", "maxLength": 1024 },
+        "role": { "type": "string", "description": "User system role", "enum": ["admin", "accountant", "cashier", "viewer"], "maxLength": 32 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "email", "role", "createdAt", "updatedAt"]
     },
-    "StoreState": {
-      "title": "StoreState",
-      "description": "Synced store database manifest and metadata for cloud persistence",
+    "StoreSession": {
+      "title": "StoreSession",
+      "description": "Server-authorized store access session bound to Firebase Auth UID and RBAC role",
       "type": "object",
       "properties": {
-        "id": {
-          "type": "string",
-          "description": "State record ID",
-          "maxLength": 128
-        },
-        "userId": {
-          "type": "string",
-          "description": "UID of user who updated the state",
-          "maxLength": 128
-        },
-        "version": {
-          "type": "string",
-          "description": "Schema version",
-          "maxLength": 32
-        },
-        "storageMode": {
-          "type": "string",
-          "description": "Storage layout mode",
-          "enum": ["chunked_v2", "inline_v1"],
-          "maxLength": 32
-        },
-        "chunkCount": {
-          "type": "integer",
-          "description": "Number of shards in store_shards"
-        },
-        "totalChars": {
-          "type": "integer",
-          "description": "Total serialized character count"
-        },
-        "revision": {
-          "type": "integer",
-          "description": "Monotonic sync revision timestamp"
-        },
-        "originDeviceId": {
-          "type": "string",
-          "description": "Device ID that pushed this revision",
-          "maxLength": 128
-        },
-        "dataJson": {
-          "type": "string",
-          "description": "Optional inline snapshot when small",
-          "maxLength": 650000
-        },
-        "summary": {
-          "type": "string",
-          "description": "State change summary",
-          "maxLength": 512
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time",
-          "description": "Initial creation server timestamp"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time",
-          "description": "Last synced server timestamp"
-        }
+        "uid": { "type": "string", "maxLength": 128 },
+        "role": { "type": "string", "enum": ["owner", "manager", "accountant", "cashier", "viewer"], "maxLength": 32 },
+        "deviceId": { "type": "string", "maxLength": 128 },
+        "sessionProof": { "type": "string", "maxLength": 128 },
+        "revoked": { "type": "boolean" },
+        "issuedAt": { "type": "string", "format": "date-time" },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "role", "deviceId", "sessionProof", "revoked", "issuedAt", "expiresAt", "updatedAt"]
+    },
+    "StoreState": {
+      "title": "StoreState",
+      "description": "Atomic manifest pointing to verified complete store snapshot shards",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "version": { "type": "string", "maxLength": 32 },
+        "activeVersionId": { "type": "string", "maxLength": 64 },
+        "storageMode": { "type": "string", "enum": ["chunked_v2", "inline_v1"], "maxLength": 32 },
+        "chunkCount": { "type": "integer" },
+        "totalChars": { "type": "integer" },
+        "revision": { "type": "integer" },
+        "baseRevision": { "type": "integer" },
+        "checksum": { "type": "string", "maxLength": 128 },
+        "originDeviceId": { "type": "string", "maxLength": 128 },
+        "deviceId": { "type": "string", "maxLength": 128 },
+        "schemaVersion": { "type": "integer" },
+        "tombstonesCount": { "type": "integer" },
+        "pendingConflictsCount": { "type": "integer" },
+        "dataJson": { "type": "string", "maxLength": 650000 },
+        "summary": { "type": "string", "maxLength": 512 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "userId", "storageMode", "chunkCount", "totalChars", "revision", "createdAt", "updatedAt"]
     },
     "StoreShard": {
       "title": "StoreShard",
-      "description": "Chunked payload slice of the store snapshot to stay safely under 1 MiB per document",
+      "description": "Immutable versioned payload slice (< 1 MiB) verified by checksum and revision",
       "type": "object",
       "properties": {
-        "id": {
-          "type": "string",
-          "description": "Shard document ID",
-          "maxLength": 128
-        },
-        "stateId": {
-          "type": "string",
-          "description": "Parent store_state document ID",
-          "maxLength": 128
-        },
-        "userId": {
-          "type": "string",
-          "description": "UID of user who wrote the shard",
-          "maxLength": 128
-        },
-        "shardIndex": {
-          "type": "integer",
-          "description": "Zero-based shard sequence index"
-        },
-        "chunkCount": {
-          "type": "integer",
-          "description": "Total shards for this revision"
-        },
-        "revision": {
-          "type": "integer",
-          "description": "Parent manifest revision"
-        },
-        "payload": {
-          "type": "string",
-          "description": "Serialized slice payload",
-          "maxLength": 650000
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time",
-          "description": "Creation server timestamp"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time",
-          "description": "Update server timestamp"
-        }
+        "id": { "type": "string", "maxLength": 128 },
+        "stateId": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "versionId": { "type": "string", "maxLength": 64 },
+        "shardIndex": { "type": "integer" },
+        "chunkCount": { "type": "integer" },
+        "revision": { "type": "integer" },
+        "checksum": { "type": "string", "maxLength": 128 },
+        "payload": { "type": "string", "maxLength": 650000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "stateId", "userId", "shardIndex", "chunkCount", "revision", "payload", "createdAt", "updatedAt"]
     },
     "ConnectedDevice": {
       "title": "ConnectedDevice",
-      "description": "Connected laptop/phone/tablet device telemetry for Firestore sync",
+      "description": "Connected device telemetry and sync status",
       "type": "object",
       "properties": {
-        "deviceId": {
-          "type": "string",
-          "description": "Unique device identifier",
-          "maxLength": 128
-        },
-        "userId": {
-          "type": "string",
-          "description": "Authenticated user UID",
-          "maxLength": 128
-        },
-        "deviceName": {
-          "type": "string",
-          "description": "Friendly device name",
-          "maxLength": 128
-        },
-        "deviceType": {
-          "type": "string",
-          "enum": ["desktop", "mobile", "tablet"],
-          "maxLength": 32
-        },
-        "browser": {
-          "type": "string",
-          "maxLength": 128
-        },
-        "os": {
-          "type": "string",
-          "maxLength": 128
-        },
-        "syncType": {
-          "type": "string",
-          "enum": ["firebase_push", "firebase_pull", "pull", "push"],
-          "maxLength": 32
-        },
-        "syncStatus": {
-          "type": "string",
-          "enum": ["success", "failed", "pending"],
-          "maxLength": 32
-        },
-        "customersCount": {
-          "type": "integer"
-        },
-        "ordersCount": {
-          "type": "integer"
-        },
-        "expensesCount": {
-          "type": "integer"
-        },
-        "journalEntriesCount": {
-          "type": "integer"
-        },
-        "latencyMs": {
-          "type": "integer"
-        },
-        "lastSyncIso": {
-          "type": "string",
-          "maxLength": 64
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "deviceId": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "deviceName": { "type": "string", "maxLength": 128 },
+        "deviceType": { "type": "string", "enum": ["desktop", "mobile", "tablet"], "maxLength": 32 },
+        "browser": { "type": "string", "maxLength": 128 },
+        "os": { "type": "string", "maxLength": 128 },
+        "syncType": { "type": "string", "enum": ["firebase_push", "firebase_pull", "pull", "push"], "maxLength": 32 },
+        "syncStatus": { "type": "string", "enum": ["success", "failed", "pending", "conflict"], "maxLength": 32 },
+        "customersCount": { "type": "integer" },
+        "ordersCount": { "type": "integer" },
+        "expensesCount": { "type": "integer" },
+        "journalEntriesCount": { "type": "integer" },
+        "latencyMs": { "type": "integer" },
+        "lastSyncIso": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["deviceId", "userId", "deviceName", "deviceType", "browser", "os", "syncType", "syncStatus", "createdAt", "updatedAt"]
     },
-    "CloudAuditLog": {
-      "title": "CloudAuditLog",
-      "description": "Auditable administrative and financial actions log",
+    "SyncConflict": {
+      "title": "SyncConflict",
+      "description": "Recorded multi-device concurrent edit conflict preserved for safe manual resolution",
       "type": "object",
       "properties": {
-        "id": {
-          "type": "string",
-          "description": "Log ID",
-          "maxLength": 128
-        },
-        "userId": {
-          "type": "string",
-          "description": "Actor user UID",
-          "maxLength": 128
-        },
-        "action": {
-          "type": "string",
-          "description": "Action performed",
-          "maxLength": 64
-        },
-        "entityType": {
-          "type": "string",
-          "description": "Entity affected",
-          "maxLength": 64
-        },
-        "details": {
-          "type": "string",
-          "description": "Log description",
-          "maxLength": 1024
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time",
-          "description": "Server timestamp of action"
-        }
+        "id": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "table": { "type": "string", "maxLength": 64 },
+        "recordId": { "type": "string", "maxLength": 128 },
+        "recordLabel": { "type": "string", "maxLength": 256 },
+        "conflictType": { "type": "string", "enum": ["concurrent_edit", "edit_vs_delete"], "maxLength": 32 },
+        "localDeviceId": { "type": "string", "maxLength": 128 },
+        "remoteDeviceId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["pending", "resolved"], "maxLength": 32 },
+        "resolution": { "type": "string", "enum": ["local", "remote", "merged"], "maxLength": 32 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "table", "recordId", "conflictType", "status", "createdAt", "updatedAt"]
+    },
+    "CloudAuditLog": {
+      "title": "CloudAuditLog",
+      "description": "Immutable auditable administrative and financial sync action log",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "action": { "type": "string", "maxLength": 64 },
+        "entityType": { "type": "string", "maxLength": 64 },
+        "details": { "type": "string", "maxLength": 1024 },
+        "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "userId", "action", "details", "createdAt"]
     }
@@ -278,9 +141,13 @@
       "schema": { "$ref": "#/entities/UserProfile" },
       "description": "User profile documents keyed by Auth UID"
     },
+    "/store_sessions/{uid}": {
+      "schema": { "$ref": "#/entities/StoreSession" },
+      "description": "Server-authorized store sessions validating password-unlocked RBAC access"
+    },
     "/store_state/{stateId}": {
       "schema": { "$ref": "#/entities/StoreState" },
-      "description": "Synced store manifest and metadata for cloud persistence"
+      "description": "Atomic store manifest pointing to versioned complete payload shards"
     },
     "/store_shards/{shardId}": {
       "schema": { "$ref": "#/entities/StoreShard" },
@@ -289,6 +156,10 @@
     "/connected_devices/{deviceId}": {
       "schema": { "$ref": "#/entities/ConnectedDevice" },
       "description": "Synced client devices and health telemetry"
+    },
+    "/sync_conflicts/{conflictId}": {
+      "schema": { "$ref": "#/entities/SyncConflict" },
+      "description": "Cross-device sync conflicts preserved for safe resolution"
     },
     "/cloud_audit_logs/{logId}": {
       "schema": { "$ref": "#/entities/CloudAuditLog" },

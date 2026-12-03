@@ -37,10 +37,18 @@ import {
   FiscalYear,
   AppRole,
   Permission,
-  IdempotencyRecord
+  IdempotencyRecord,
+  SyncStatusState,
+  SyncConflictRecord
 } from '../types';
 import { exportToZip } from '../utils/dataExporter';
 import { getOrCreateCurrentDevice } from '../utils/deviceTracker';
+import { getAuthSession, getAuthHeaders } from '../utils/authSession';
+import {
+  stampLocalMutations,
+  mergeStoreStatesThreeWay,
+  resolveConflictInState
+} from '../services/StoreSyncEngine';
 import { INITIAL_DATA } from '../data/initialData';
 import { useFirebase } from '../firebase/FirebaseContext';
 import { DEFAULT_CHART_OF_ACCOUNTS } from '../data/defaultChartOfAccounts';
@@ -417,8 +425,19 @@ interface StoreContextType {
   isSyncing: boolean;
   lastSyncTime: string | null;
   syncWithServer: () => Promise<void>;
+  forceSyncNow: () => Promise<void>;
   realtimeStatus: 'connected' | 'connecting' | 'disconnected' | 'offline';
   lastRealtimeEvent: { table: string; eventType: string; time: string } | null;
+  syncStatus: SyncStatusState;
+  syncError: string | null;
+  pendingSyncCount: number;
+  hasInitializedFromCloud: boolean;
+  syncConflicts: SyncConflictRecord[];
+  resolveSyncConflict: (
+    conflictId: string,
+    choice: 'local' | 'remote' | 'merged',
+    customRecord?: any
+  ) => void;
 
   // Marketing & Batches
   addMarketingCampaign: (campaign: Omit<MarketingCampaign, 'id' | 'campaignNumber' | 'actualSpend' | 'createdAt'>) => void;
@@ -506,23 +525,72 @@ interface StoreContextType {
   }) => void;
 }
 
-const STORAGE_KEY = 'top_store_app_data_v4_clean';
+const STORAGE_KEY = 'top_store_app_data_v5_cloud';
 
 const StoreContext = createContext<StoreContextType | undefined>(undefined);
 
+const RESCUE_V4_KEY = 'top_store_rescued_v4_records';
+const CLOUD_FLOOR_ISO = '2026-12-02T19:32:19.757Z';
+const RESCUABLE_TABLES = [
+  'customers',
+  'orders',
+  'payments',
+  'expenses',
+  'purchaseBatches',
+  'shipments',
+  'otherReceivables',
+  'financialTransactions',
+  'journalEntries',
+  'deliveryOrders',
+  'auditLogs'
+] as const;
+
 export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [data, setData] = useState<TopStoreBackup>(() => {
-    // Purge legacy caches so users start with the clean audited dataset as requested
+    // Purge legacy pre-cloud local caches (v1..v4), but first rescue any unsynced records strictly newer than CLOUD_FLOOR_ISO
     try {
       if (typeof window !== 'undefined' && window.localStorage) {
-        ['top_store_app_data_v1', 'top_store_app_data_v2', 'top_store_app_data_v2_clean', 'top_store_app_data_v3_clean'].forEach(k => {
+        const legacyV4Raw = localStorage.getItem('top_store_app_data_v4_clean');
+        if (legacyV4Raw) {
+          try {
+            const parsedV4 = JSON.parse(legacyV4Raw);
+            if (parsedV4?.tables) {
+              const newerDelta: Record<string, any[]> = {};
+              let newerCount = 0;
+              for (const tKey of RESCUABLE_TABLES) {
+                const rows = Array.isArray(parsedV4.tables[tKey]) ? parsedV4.tables[tKey] : [];
+                const fresh = rows.filter((r: any) => {
+                  const ts = String(r?._updatedAt || r?.updatedAt || r?.createdAt || '');
+                  return ts > CLOUD_FLOOR_ISO;
+                });
+                if (fresh.length > 0) {
+                  newerDelta[tKey] = fresh;
+                  newerCount += fresh.length;
+                }
+              }
+              if (newerCount > 0 && !localStorage.getItem(RESCUE_V4_KEY)) {
+                localStorage.setItem(RESCUE_V4_KEY, JSON.stringify(newerDelta));
+              }
+            }
+          } catch {
+            // Ignore malformed legacy cache
+          }
+        }
+
+        [
+          'top_store_app_data_v1',
+          'top_store_app_data_v2',
+          'top_store_app_data_v2_clean',
+          'top_store_app_data_v3_clean',
+          'top_store_app_data_v4_clean'
+        ].forEach((k) => {
           if (localStorage.getItem(k)) {
             localStorage.removeItem(k);
           }
         });
       }
     } catch (e) {
-      console.warn('Could not clear legacy storage', e);
+      console.warn('Could not inspect or clear legacy storage', e);
     }
 
     let saved: string | null = null;
@@ -533,138 +601,45 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     } catch (e) {
       console.warn('Could not read from localStorage', e);
     }
+
     if (saved) {
       try {
         const parsed = JSON.parse(saved);
-        // If saved data is from an older dataset, discard and re-initialize from audited INITIAL_DATA
-        if (parsed.datasetId !== 'top-store-audited-clean-2026-10-25' || (parsed.version || 0) < 4) {
-          console.info('Discovered older dataset cache in localStorage. Resetting to clean audited INITIAL_DATA.');
-          try {
-            localStorage.setItem(STORAGE_KEY, JSON.stringify(INITIAL_DATA));
-          } catch (_) {}
-          return sanitizeAndReconcileJournalEntries(INITIAL_DATA);
-        }
-        if (parsed.tables && parsed.tables.accounts) {
-          // Reconcile and heal any purchase batch or financial transaction that mistakenly used 120001 instead of 120002
-          const healedBatches = (Array.isArray(parsed.tables.purchaseBatches) ? parsed.tables.purchaseBatches : (INITIAL_DATA.tables.purchaseBatches || [])).map((b: any) => {
-            let acc1 = b.accountId;
-            let name1 = b.accountName;
-            let acc2 = b.accountId2;
-            let name2 = b.accountName2;
-            if (Number(acc1) === 120001) {
-              acc1 = 120002;
-              name1 = 'فيزا كارد بنك التجاري اليمني';
-            }
-            if (Number(acc2) === 120001) {
-              acc2 = 120002;
-              name2 = 'فيزا كارد بنك التجاري اليمني';
-            }
-            return {
-              ...b,
-              accountId: acc1,
-              accountName: name1,
-              accountId2: acc2,
-              accountName2: name2
-            };
-          });
-
-          const healedTrx = (Array.isArray(parsed.tables.financialTransactions) ? parsed.tables.financialTransactions : INITIAL_DATA.tables.financialTransactions).map((t: any) => {
-            if (Number(t.accountId) === 120001 && (
-              String(t.transactionNumber || '').startsWith('TRX-PB-') ||
-              String(t.transactionNumber || '').startsWith('TRX-REV-PB-') ||
-              String(t.description || '').includes('شراء جماعي') ||
-              String(t.description || '').includes('دفعة') ||
-              String(t.description || '').includes('فيزا') ||
-              String(t.description || '').includes('التجاري')
-            )) {
-              return {
-                ...t,
-                accountId: 120002,
-                description: String(t.description || '').replace('البنك التجاري اليمني', 'فيزا كارد بنك التجاري اليمني')
-              };
-            }
-            return t;
-          });
-
-          const healedJournals = (Array.isArray(parsed.tables.journalEntries) ? parsed.tables.journalEntries : INITIAL_DATA.tables.journalEntries).map((je: any) => {
-            if (je.lines && Array.isArray(je.lines)) {
-              return {
-                ...je,
-                lines: je.lines.map((l: any) => {
-                  if (Number(l.accountId) === 120001 && (je.sourceType === 'purchase_batch' || String(je.description || '').includes('شراء بضاعة') || String(je.entryNumber || '').includes('JE-PB-'))) {
-                    return {
-                      ...l,
-                      accountId: 120002,
-                      accountName: 'فيزا كارد بنك التجاري اليمني'
-                    };
-                  }
-                  return l;
-                })
-              };
-            }
-            return je;
-          });
-
+        // Accept localStorage cache ONLY if it carries a verified Cloud Firestore revision > 0
+        if (parsed?.tables && Number(parsed.cloudRevision || 0) > 0) {
           return sanitizeAndReconcileJournalEntries({
             ...parsed,
             tables: {
               ...INITIAL_DATA.tables,
               ...parsed.tables,
-              accounts: (() => {
-                const existing = Array.isArray(parsed.tables.accounts) ? [...parsed.tables.accounts] : [];
-                const filtered = existing.filter((a: any) => Number(a.id) !== 150002);
-                const existingIds = new Set(filtered.map((a: any) => Number(a.id)));
-                (INITIAL_DATA.tables.accounts || []).forEach((initAcc: any) => {
-                  if (!existingIds.has(Number(initAcc.id)) && Number(initAcc.id) !== 150002) {
-                    filtered.push(initAcc);
-                  }
-                });
-                return filtered;
-              })(),
-              paymentMethods: (() => {
-                const methods = Array.isArray(parsed.tables.paymentMethods) && parsed.tables.paymentMethods.length > 0
-                  ? parsed.tables.paymentMethods
-                  : (INITIAL_DATA.tables.paymentMethods || []);
-                return methods.map((pm: any) => Number(pm.accountId) === 150002 ? { ...pm, accountId: 120003 } : pm);
-              })(),
-              customers: Array.isArray(parsed.tables.customers) && parsed.tables.customers.length > 0 ? parsed.tables.customers : INITIAL_DATA.tables.customers,
-              orders: Array.isArray(parsed.tables.orders) && parsed.tables.orders.length > 0 ? parsed.tables.orders : INITIAL_DATA.tables.orders,
-              payments: Array.isArray(parsed.tables.payments) && parsed.tables.payments.length > 0 ? parsed.tables.payments : INITIAL_DATA.tables.payments,
-              financialTransactions: healedTrx,
-              expenses: Array.isArray(parsed.tables.expenses) && parsed.tables.expenses.length > 0 ? parsed.tables.expenses : INITIAL_DATA.tables.expenses,
-              journalEntries: healedJournals,
-              journalLines: Array.isArray(parsed.tables.journalLines) && parsed.tables.journalLines.length > 0 ? parsed.tables.journalLines : INITIAL_DATA.tables.journalLines,
-              shipments: Array.isArray(parsed.tables.shipments) && parsed.tables.shipments.length > 0 ? parsed.tables.shipments : (INITIAL_DATA.tables.shipments || []),
-              shipmentItems: Array.isArray(parsed.tables.shipmentItems) ? parsed.tables.shipmentItems : [],
-              marketingCampaigns: Array.isArray(parsed.tables.marketingCampaigns) && parsed.tables.marketingCampaigns.length > 0 ? parsed.tables.marketingCampaigns : (INITIAL_DATA.tables.marketingCampaigns || []),
-              marketingChannels: Array.isArray(parsed.tables.marketingChannels) && parsed.tables.marketingChannels.length > 0 ? parsed.tables.marketingChannels : (INITIAL_DATA.tables.marketingChannels || []),
-              discountCodes: Array.isArray(parsed.tables.discountCodes) && parsed.tables.discountCodes.length > 0 ? parsed.tables.discountCodes : (INITIAL_DATA.tables.discountCodes || []),
-              marketingBudgets: Array.isArray(parsed.tables.marketingBudgets) ? parsed.tables.marketingBudgets : [],
-              referrals: Array.isArray(parsed.tables.referrals) ? parsed.tables.referrals : [],
-              purchaseBatches: healedBatches,
-              installmentPlans: Array.isArray(parsed.tables.installmentPlans) ? parsed.tables.installmentPlans : [],
-              otherReceivables: Array.isArray(parsed.tables.otherReceivables) && parsed.tables.otherReceivables.length > 0 ? parsed.tables.otherReceivables : (INITIAL_DATA.tables.otherReceivables || []),
-              couriers: (Array.isArray(parsed.tables.couriers) && parsed.tables.couriers.length > 0 ? parsed.tables.couriers : (INITIAL_DATA.tables.couriers || [])).map((c: any) => ({
-                ...c,
-                currentCustodyBalance: 0
-              })),
-              deliveryTrips: Array.isArray(parsed.tables.deliveryTrips) ? parsed.tables.deliveryTrips : [],
-              deliveryOrders: Array.isArray(parsed.tables.deliveryOrders) && parsed.tables.deliveryOrders.length > 0 ? parsed.tables.deliveryOrders : (INITIAL_DATA.tables.deliveryOrders || []),
-              courierSettlements: Array.isArray(parsed.tables.courierSettlements) && parsed.tables.courierSettlements.length > 0 ? parsed.tables.courierSettlements : (INITIAL_DATA.tables.courierSettlements || []),
-              deliveryCashCollections: Array.isArray(parsed.tables.deliveryCashCollections) && parsed.tables.deliveryCashCollections.length > 0 ? parsed.tables.deliveryCashCollections : (INITIAL_DATA.tables.deliveryCashCollections || []),
-              workers: Array.isArray(parsed.tables.workers) && parsed.tables.workers.length > 0 ? parsed.tables.workers : (INITIAL_DATA.tables.workers || []),
-              chartAccounts: Array.isArray(parsed.tables.chartAccounts) && parsed.tables.chartAccounts.length > 0 ? parsed.tables.chartAccounts : DEFAULT_CHART_OF_ACCOUNTS,
-              fiscalPeriods: Array.isArray(parsed.tables.fiscalPeriods) && parsed.tables.fiscalPeriods.length > 0 ? parsed.tables.fiscalPeriods : DEFAULT_FISCAL_PERIODS,
-              fiscalYears: Array.isArray(parsed.tables.fiscalYears) && parsed.tables.fiscalYears.length > 0 ? parsed.tables.fiscalYears : DEFAULT_FISCAL_YEARS,
-              idempotencyRecords: Array.isArray(parsed.tables.idempotencyRecords) ? parsed.tables.idempotencyRecords : [],
-              auditLogs: Array.isArray(parsed.tables.auditLogs) ? parsed.tables.auditLogs : []
+              chartAccounts:
+                Array.isArray(parsed.tables.chartAccounts) && parsed.tables.chartAccounts.length > 0
+                  ? parsed.tables.chartAccounts
+                  : DEFAULT_CHART_OF_ACCOUNTS,
+              fiscalPeriods:
+                Array.isArray(parsed.tables.fiscalPeriods) && parsed.tables.fiscalPeriods.length > 0
+                  ? parsed.tables.fiscalPeriods
+                  : DEFAULT_FISCAL_PERIODS,
+              fiscalYears:
+                Array.isArray(parsed.tables.fiscalYears) && parsed.tables.fiscalYears.length > 0
+                  ? parsed.tables.fiscalYears
+                  : DEFAULT_FISCAL_YEARS
             }
           });
         }
       } catch (e) {
-        console.error('Failed to parse saved state, using default initial data', e);
+        console.warn('Ignoring corrupted cloud cache in localStorage, waiting for Cloud Firestore.', e);
       }
     }
+
+    // No verified cloud cache yet: clear any stale pending counter from older app builds
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        localStorage.removeItem(STORAGE_KEY);
+        localStorage.removeItem('topstore_pending_sync_v1');
+      }
+    } catch {}
+
     return sanitizeAndReconcileJournalEntries(INITIAL_DATA);
   });
 
@@ -681,24 +656,450 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   // Cloud Synchronization state
   const {
     currentUser: firebaseUser,
+    sessionAuthorized,
+    sessionRole,
+    connectCloudWithPasswordSession,
     saveStoreToCloud,
     loadStoreFromCloud,
-    subscribeToCloudStore
+    subscribeToCloudStore,
+    recordSyncConflictInCloud
   } = useFirebase();
   const [isSyncing, setIsSyncing] = useState(false);
-  const [hasInitializedFromServer, setHasInitializedFromServer] = useState(false);
+  const [hasInitializedFromCloud, setHasInitializedFromCloud] = useState(false);
   const [lastSyncTime, setLastSyncTime] = useState<string | null>(null);
-  const [realtimeStatus, setRealtimeStatus] = useState<'connected' | 'connecting' | 'disconnected' | 'offline'>('disconnected');
+  const [realtimeStatus, setRealtimeStatus] = useState<'connected' | 'connecting' | 'disconnected' | 'offline'>(
+    typeof navigator !== 'undefined' && navigator.onLine === false ? 'offline' : 'disconnected'
+  );
+  const [syncStatus, setSyncStatus] = useState<SyncStatusState>(
+    typeof navigator !== 'undefined' && navigator.onLine === false ? 'offline' : 'connected'
+  );
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [pendingSyncCount, setPendingSyncCount] = useState<number>(() => {
+    try {
+      return Number(localStorage.getItem('topstore_pending_sync_v1') || 0);
+    } catch {
+      return 0;
+    }
+  });
   const [lastRealtimeEvent, setLastRealtimeEvent] = useState<{ table: string; eventType: string; time: string } | null>(null);
+
   const suppressCloudPushRef = React.useRef(false);
   const lastAppliedCloudRevRef = React.useRef<number>(0);
+  const baseSnapshotRef = React.useRef<TopStoreBackup | null>(null);
+  const prevStampedSnapshotRef = React.useRef<TopStoreBackup | null>(data);
   const dataRef = React.useRef<TopStoreBackup>(data);
+  const isPushingCloudRef = React.useRef(false);
+
   useEffect(() => {
     dataRef.current = data;
   }, [data]);
 
-  // Sync pull from server
-  const syncWithServer = async () => {
+  const persistLocalMirror = React.useCallback(async (snapshot: TopStoreBackup, rev?: number) => {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(snapshot));
+    } catch {}
+    const authSess = getAuthSession();
+    if (!authSess?.token) return;
+    try {
+      const dev = getOrCreateCurrentDevice();
+      await fetch('/api/sync/push', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...getAuthHeaders()
+        },
+        body: JSON.stringify({
+          data: snapshot,
+          device: dev,
+          cloudRevision: rev || snapshot.cloudRevision,
+          forceMirror: true
+        })
+      });
+    } catch {
+      // Offline mirror failure is non-fatal when Cloud Firestore is authoritative
+    }
+  }, []);
+
+  const syncConflicts = useMemo(() => {
+    return (data.syncConflicts || []).filter((c) => c.status === 'pending');
+  }, [data.syncConflicts]);
+
+  const applyAndReconcileCloud = React.useCallback(
+    async (options?: { allowSeedIfEmpty?: boolean }) => {
+      if (!firebaseUser || !sessionAuthorized) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        setSyncStatus('offline');
+        setRealtimeStatus('offline');
+        return;
+      }
+
+      const currentDev = getOrCreateCurrentDevice();
+      const safeDevId = currentDev.deviceId.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 128);
+      setIsSyncing(true);
+      setSyncStatus('loading');
+      setSyncError(null);
+
+      try {
+        const cloudRes = await loadStoreFromCloud();
+        if (!cloudRes || !cloudRes.dataJson) {
+          if (options?.allowSeedIfEmpty) {
+            const authSess = getAuthSession();
+            if (authSess?.token) {
+              // Check authenticated server mirror before initializing empty cloud
+              try {
+                const res = await fetch(`/api/sync/pull?deviceId=${encodeURIComponent(safeDevId)}`, {
+                  headers: getAuthHeaders()
+                });
+                if (res.ok) {
+                  const json = await res.json();
+                  if (json?.success && json.data?.tables) {
+                    const cleaned = sanitizeAndReconcileJournalEntries(json.data);
+                    suppressCloudPushRef.current = true;
+                    prevStampedSnapshotRef.current = cleaned;
+                    setData(cleaned);
+                    setTimeout(() => {
+                      suppressCloudPushRef.current = false;
+                    }, 300);
+                  }
+                }
+              } catch {}
+            }
+          }
+          setHasInitializedFromCloud(true);
+          setSyncStatus('connected');
+          return;
+        }
+
+        const parsed = JSON.parse(cloudRes.dataJson);
+        if (!parsed || !parsed.tables) {
+          throw new Error('البيانات المستلمة من Cloud Firestore غير صالحة.');
+        }
+
+        const cloudCleaned = sanitizeAndReconcileJournalEntries({
+          ...parsed,
+          cloudRevision: cloudRes.revision,
+          activeVersionId: cloudRes.activeVersionId,
+          checksum: cloudRes.checksum
+        });
+
+        const localCurrent = dataRef.current;
+        const localHasVerifiedCloudBase = Number(localCurrent?.cloudRevision || 0) > 0;
+        const hasOfflinePending =
+          localHasVerifiedCloudBase &&
+          (pendingSyncCount > 0 ||
+            (typeof localStorage !== 'undefined' &&
+              Number(localStorage.getItem('topstore_pending_sync_v1') || 0) > 0));
+
+        const isFirstCloudLoad = !hasInitializedFromCloud && lastAppliedCloudRevRef.current === 0;
+
+        let nextState: TopStoreBackup = cloudCleaned;
+        let needsCloudRepush = false;
+        let detectedConflicts: SyncConflictRecord[] = [];
+        let rescuedAnyDelta = false;
+
+        if (!localHasVerifiedCloudBase || (isFirstCloudLoad && !hasOfflinePending)) {
+          // Pure Cloud-First bootstrap: Cloud Firestore is Single Source of Truth!
+          nextState = cloudCleaned;
+        } else if (baseSnapshotRef.current || hasOfflinePending) {
+          const mergeRes = mergeStoreStatesThreeWay(
+            baseSnapshotRef.current || { ...cloudCleaned, cloudRevision: localCurrent.cloudRevision },
+            localCurrent,
+            cloudCleaned,
+            safeDevId
+          );
+          nextState = sanitizeAndReconcileJournalEntries({
+            ...mergeRes.mergedState,
+            cloudRevision: cloudRes.revision,
+            activeVersionId: cloudRes.activeVersionId
+          });
+          detectedConflicts = mergeRes.newConflicts;
+          needsCloudRepush = mergeRes.hadLocalAdditionsOrEdits && detectedConflicts.length === 0;
+        }
+
+        // Non-destructively merge any rescued post-cloud local records (from v4 cache) if strictly newer than cloud
+        try {
+          const rescuedRaw = typeof localStorage !== 'undefined' ? localStorage.getItem(RESCUE_V4_KEY) : null;
+          if (rescuedRaw) {
+            const rescuedDelta = JSON.parse(rescuedRaw);
+            const cloudCutoff = cloudRes.updatedAtIso || CLOUD_FLOOR_ISO;
+            const updatedTables: any = { ...nextState.tables };
+            for (const tKey of RESCUABLE_TABLES) {
+              const deltaRows = Array.isArray(rescuedDelta?.[tKey]) ? rescuedDelta[tKey] : [];
+              if (deltaRows.length === 0) continue;
+              const existingRows = Array.isArray(updatedTables[tKey]) ? updatedTables[tKey] : [];
+              const existingIds = new Set(existingRows.map((r: any) => String(r?.id)));
+              const toAppend = deltaRows.filter((r: any) => {
+                const ts = String(r?._updatedAt || r?.updatedAt || r?.createdAt || '');
+                return r?.id !== undefined && !existingIds.has(String(r.id)) && ts > cloudCutoff;
+              });
+              if (toAppend.length > 0) {
+                updatedTables[tKey] = [...toAppend, ...existingRows];
+                rescuedAnyDelta = true;
+              }
+            }
+            if (rescuedAnyDelta) {
+              nextState = sanitizeAndReconcileJournalEntries({
+                ...nextState,
+                tables: updatedTables
+              });
+              needsCloudRepush = true;
+            } else {
+              localStorage.removeItem(RESCUE_V4_KEY);
+            }
+          }
+        } catch {
+          // Ignore malformed rescue payload
+        }
+
+        baseSnapshotRef.current = cloudCleaned;
+        lastAppliedCloudRevRef.current = cloudRes.revision;
+        prevStampedSnapshotRef.current = nextState;
+
+        suppressCloudPushRef.current = true;
+        setData(nextState);
+        void persistLocalMirror(nextState, cloudRes.revision);
+
+        if (detectedConflicts.length > 0) {
+          detectedConflicts.forEach((c) => {
+            void recordSyncConflictInCloud(c);
+          });
+          setSyncStatus('conflict');
+          showNotification(
+            `تم اكتشاف ${detectedConflicts.length} تعارض أثناء دمج تعديلات جهازين. يرجى مراجعته في شاشة المزامنة.`,
+            'warning'
+          );
+        } else if (needsCloudRepush) {
+          const repushRes = await saveStoreToCloud(
+            JSON.stringify(nextState),
+            'دمج ومزامنة تعديلات متزامنة عبر 3-Way Merge',
+            {
+              customersCount: nextState.tables.customers?.length || 0,
+              ordersCount: nextState.tables.orders?.length || 0,
+              expensesCount: nextState.tables.expenses?.length || 0,
+              journalEntriesCount: nextState.tables.journalEntries?.length || 0
+            },
+            safeDevId,
+            {
+              expectedBaseRevision: cloudRes.revision,
+              tombstonesCount: nextState.syncTombstones?.length || 0,
+              pendingConflictsCount: (nextState.syncConflicts || []).filter((c) => c.status === 'pending').length
+            }
+          );
+          if (repushRes.ok && repushRes.revision) {
+            baseSnapshotRef.current = { ...nextState, cloudRevision: repushRes.revision };
+            lastAppliedCloudRevRef.current = repushRes.revision;
+            setPendingSyncCount(0);
+            try {
+              localStorage.setItem('topstore_pending_sync_v1', '0');
+              if (rescuedAnyDelta) localStorage.removeItem(RESCUE_V4_KEY);
+            } catch {}
+            setSyncStatus('synced');
+            setLastSyncTime(new Date().toLocaleTimeString('ar-YE'));
+            if (rescuedAnyDelta) {
+              showNotification('تم استرجاع ومزامنة السجلات المحلية الأحدث ودمجها مع السحابة بأمان.', 'success');
+            }
+          } else if (repushRes.status === 'offline') {
+            setSyncStatus('offline');
+          } else {
+            setSyncStatus('error');
+            setSyncError(repushRes.errorMessage || 'تعذر حفظ التعديلات المدمجة');
+          }
+        } else {
+          setPendingSyncCount(0);
+          try {
+            localStorage.setItem('topstore_pending_sync_v1', '0');
+          } catch {}
+          const pendingCnt = (nextState.syncConflicts || []).filter((c) => c.status === 'pending').length;
+          setSyncStatus(pendingCnt > 0 ? 'conflict' : 'synced');
+          setLastSyncTime(new Date().toLocaleTimeString('ar-YE'));
+        }
+
+        setHasInitializedFromCloud(true);
+        setRealtimeStatus('connected');
+        setLastRealtimeEvent({
+          table: 'Cloud Firestore',
+          eventType: 'SYNC_VERIFIED',
+          time: new Date().toLocaleTimeString('ar-YE')
+        });
+      } catch (err: any) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const isOffline =
+          msg.includes('offline') ||
+          msg.includes('network') ||
+          (typeof navigator !== 'undefined' && navigator.onLine === false);
+        setSyncError(msg);
+        setSyncStatus(isOffline ? 'offline' : 'error');
+        setRealtimeStatus(isOffline ? 'offline' : 'disconnected');
+        // Never mark hasInitializedFromCloud=true on failed initial cloud load;
+        // App.tsx Cloud Hydration Gate handles Retry or explicit cached-cloud offline view.
+      } finally {
+        setIsSyncing(false);
+        setTimeout(() => {
+          suppressCloudPushRef.current = false;
+        }, 450);
+      }
+    },
+    [
+      firebaseUser,
+      sessionAuthorized,
+      loadStoreFromCloud,
+      saveStoreToCloud,
+      recordSyncConflictInCloud,
+      persistLocalMirror,
+      hasInitializedFromCloud,
+      pendingSyncCount
+    ]
+  );
+
+  const pushStateToCloudWithMerge = React.useCallback(
+    async (candidateState: TopStoreBackup, attempt: number = 0): Promise<void> => {
+      if (!firebaseUser || !sessionAuthorized) return;
+      if (sessionRole === 'viewer') return;
+      if (isPushingCloudRef.current && attempt === 0) return;
+
+      const currentDev = getOrCreateCurrentDevice();
+      const safeDevId = currentDev.deviceId.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 128);
+
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        setSyncStatus('offline');
+        setRealtimeStatus('offline');
+        return;
+      }
+
+      isPushingCloudRef.current = true;
+      setIsSyncing(true);
+      setSyncStatus('syncing');
+      setSyncError(null);
+
+      try {
+        const stamped = stampLocalMutations(prevStampedSnapshotRef.current, candidateState, safeDevId);
+        prevStampedSnapshotRef.current = stamped;
+
+        const saveRes = await saveStoreToCloud(
+          JSON.stringify(stamped),
+          'مزامنة تلقائية ذرية عبر 3-Way Sync',
+          {
+            customersCount: stamped.tables.customers?.length || 0,
+            ordersCount: stamped.tables.orders?.length || 0,
+            expensesCount: stamped.tables.expenses?.length || 0,
+            journalEntriesCount: stamped.tables.journalEntries?.length || 0
+          },
+          safeDevId,
+          {
+            expectedBaseRevision:
+              lastAppliedCloudRevRef.current > 0 ? lastAppliedCloudRevRef.current : undefined,
+            tombstonesCount: stamped.syncTombstones?.length || 0,
+            pendingConflictsCount: (stamped.syncConflicts || []).filter((c) => c.status === 'pending').length
+          }
+        );
+
+        if (saveRes.ok && saveRes.revision) {
+          const committedState: TopStoreBackup = {
+            ...stamped,
+            cloudRevision: saveRes.revision,
+            activeVersionId: saveRes.activeVersionId,
+            checksum: saveRes.checksum
+          };
+          baseSnapshotRef.current = committedState;
+          lastAppliedCloudRevRef.current = saveRes.revision;
+          prevStampedSnapshotRef.current = committedState;
+          setPendingSyncCount(0);
+          try {
+            localStorage.setItem('topstore_pending_sync_v1', '0');
+          } catch {}
+          void persistLocalMirror(committedState, saveRes.revision);
+          const pendingCnt = (committedState.syncConflicts || []).filter((c) => c.status === 'pending').length;
+          setSyncStatus(pendingCnt > 0 ? 'conflict' : 'synced');
+          setLastSyncTime(new Date().toLocaleTimeString('ar-YE'));
+          setRealtimeStatus('connected');
+          return;
+        }
+
+        if (saveRes.status === 'conflict' && attempt < 2) {
+          // Concurrent write detected by Firestore transaction! Pull latest remote and run 3-way merge
+          const remoteRes = await loadStoreFromCloud();
+          if (remoteRes && remoteRes.dataJson) {
+            const remoteCleaned = sanitizeAndReconcileJournalEntries({
+              ...JSON.parse(remoteRes.dataJson),
+              cloudRevision: remoteRes.revision,
+              activeVersionId: remoteRes.activeVersionId
+            });
+            const mergeRes = mergeStoreStatesThreeWay(
+              baseSnapshotRef.current,
+              stamped,
+              remoteCleaned,
+              safeDevId
+            );
+            const nextMerged = sanitizeAndReconcileJournalEntries({
+              ...mergeRes.mergedState,
+              cloudRevision: remoteRes.revision
+            });
+
+            baseSnapshotRef.current = remoteCleaned;
+            lastAppliedCloudRevRef.current = remoteRes.revision;
+            prevStampedSnapshotRef.current = nextMerged;
+
+            suppressCloudPushRef.current = true;
+            setData(nextMerged);
+            try {
+              localStorage.setItem(STORAGE_KEY, JSON.stringify(nextMerged));
+            } catch {}
+            setTimeout(() => {
+              suppressCloudPushRef.current = false;
+            }, 350);
+
+            if (mergeRes.newConflicts.length > 0) {
+              mergeRes.newConflicts.forEach((c) => void recordSyncConflictInCloud(c));
+              setSyncStatus('conflict');
+              setSyncError('يوجد تعارض بين تعديلات جهازين يحتاج إلى معالجة يدوية.');
+              showNotification('تم اكتشاف تعارض متزامن بين جهازين وتم حفظ النسختين بأمان.', 'warning');
+              return;
+            }
+
+            // No field conflict -> cleanly retry transactional commit on top of new remote revision!
+            isPushingCloudRef.current = false;
+            await pushStateToCloudWithMerge(nextMerged, attempt + 1);
+            return;
+          }
+        }
+
+        if (saveRes.status === 'offline') {
+          setSyncStatus('offline');
+          setRealtimeStatus('offline');
+          setSyncError(saveRes.errorMessage || 'لا يوجد اتصال بالإنترنت');
+          return;
+        }
+
+        setSyncStatus('error');
+        setSyncError(saveRes.errorMessage || 'فشل الحفظ السحابي إلى Cloud Firestore');
+      } catch (err: any) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setSyncStatus(typeof navigator !== 'undefined' && navigator.onLine === false ? 'offline' : 'error');
+        setSyncError(msg);
+      } finally {
+        isPushingCloudRef.current = false;
+        setIsSyncing(false);
+      }
+    },
+    [
+      firebaseUser,
+      sessionAuthorized,
+      sessionRole,
+      saveStoreToCloud,
+      loadStoreFromCloud,
+      persistLocalMirror,
+      recordSyncConflictInCloud
+    ]
+  );
+
+  // Unified manual / fallback sync function
+  const syncWithServer = React.useCallback(async () => {
+    if (firebaseUser && sessionAuthorized) {
+      await applyAndReconcileCloud();
+      return;
+    }
+    const authSess = getAuthSession();
+    if (!authSess?.token) return;
     try {
       setIsSyncing(true);
       const dev = getOrCreateCurrentDevice();
@@ -710,167 +1111,75 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         os: dev.os
       }).toString();
 
-      const res = await fetch(`/api/sync/pull?${q}`);
+      const res = await fetch(`/api/sync/pull?${q}`, { headers: getAuthHeaders() });
       if (res.ok) {
         const json = await res.json();
-        if (json.success && json.data && json.data.tables) {
+        if (json.success && json.data?.tables) {
           const serverCleaned = sanitizeAndReconcileJournalEntries(json.data);
-
-          setData(prev => {
-            if (!prev || !prev.tables) {
-              try {
-                localStorage.setItem(STORAGE_KEY, JSON.stringify(serverCleaned));
-              } catch (e) {}
-              return serverCleaned;
-            }
-
-            // Identify any locally entered records (from mobile phone / laptop offline) not yet on server
-            const serverOrderIds = new Set((serverCleaned.tables.orders || []).map(o => o.id));
-            const localOnlyOrders = (prev.tables.orders || []).filter(o => !serverOrderIds.has(o.id));
-
-            const serverPaymentIds = new Set((serverCleaned.tables.payments || []).map(p => p.id));
-            const localOnlyPayments = (prev.tables.payments || []).filter(p => !serverPaymentIds.has(p.id));
-
-            const serverCustomerIds = new Set((serverCleaned.tables.customers || []).map(c => c.id));
-            const localOnlyCustomers = (prev.tables.customers || []).filter(c => !serverCustomerIds.has(c.id));
-
-            const serverExpenseIds = new Set((serverCleaned.tables.expenses || []).map(e => e.id));
-            const localOnlyExpenses = (prev.tables.expenses || []).filter(e => !serverExpenseIds.has(e.id));
-
-            if (
-              localOnlyOrders.length > 0 ||
-              localOnlyPayments.length > 0 ||
-              localOnlyCustomers.length > 0 ||
-              localOnlyExpenses.length > 0
-            ) {
-              const merged: TopStoreBackup = {
-                ...serverCleaned,
-                tables: {
-                  ...serverCleaned.tables,
-                  orders: [...localOnlyOrders, ...(serverCleaned.tables.orders || [])],
-                  payments: [...localOnlyPayments, ...(serverCleaned.tables.payments || [])],
-                  customers: [...localOnlyCustomers, ...(serverCleaned.tables.customers || [])],
-                  expenses: [...localOnlyExpenses, ...(serverCleaned.tables.expenses || [])]
-                }
-              };
-              const reconciled = sanitizeAndReconcileJournalEntries(merged);
-
-              // Push the merged state back to server so all laptops & phones receive the mobile entries immediately
-              setTimeout(async () => {
-                try {
-                  const currentDev = getOrCreateCurrentDevice();
-                  await fetch('/api/sync/push', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ data: reconciled, device: currentDev })
-                  });
-                } catch (e) {}
-              }, 100);
-
-              try {
-                localStorage.setItem(STORAGE_KEY, JSON.stringify(reconciled));
-              } catch (e) {}
-              return reconciled;
-            }
-
-            try {
-              localStorage.setItem(STORAGE_KEY, JSON.stringify(serverCleaned));
-            } catch (e) {}
-            return serverCleaned;
-          });
-
+          suppressCloudPushRef.current = true;
+          setData(serverCleaned);
           setLastSyncTime(new Date().toLocaleTimeString('ar-YE'));
+          setTimeout(() => {
+            suppressCloudPushRef.current = false;
+          }, 300);
         }
       }
-    } catch (err) {
-      console.warn('Server sync notice: operating offline/local', err);
+    } catch {
+      setSyncStatus('offline');
     } finally {
       setIsSyncing(false);
-      setHasInitializedFromServer(true);
     }
-  };
+  }, [firebaseUser, sessionAuthorized, applyAndReconcileCloud]);
 
-  // Push updates to server whenever data changes & persist to localStorage
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
-    } catch (e) {
-      console.warn('Could not persist data to localStorage', e);
+  const forceSyncNow = React.useCallback(async () => {
+    if ((!firebaseUser || !sessionAuthorized) && getAuthSession()?.firebaseProof) {
+      await connectCloudWithPasswordSession();
     }
-
-    // Prevent pushing default or stale data to server on new devices before initial pull completes
-    if (!hasInitializedFromServer) {
-      return;
+    if (pendingSyncCount > 0 && firebaseUser && sessionAuthorized) {
+      await pushStateToCloudWithMerge(dataRef.current);
+    } else {
+      await syncWithServer();
     }
+  }, [
+    pendingSyncCount,
+    firebaseUser,
+    sessionAuthorized,
+    connectCloudWithPasswordSession,
+    pushStateToCloudWithMerge,
+    syncWithServer
+  ]);
 
-    const timer = setTimeout(async () => {
-      try {
-        const dev = getOrCreateCurrentDevice();
-        await fetch('/api/sync/push', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ data, device: dev })
+  const resolveSyncConflict = React.useCallback(
+    (conflictId: string, choice: 'local' | 'remote' | 'merged', customRecord?: any) => {
+      const resolvedState = sanitizeAndReconcileJournalEntries(
+        resolveConflictInState(dataRef.current, conflictId, choice, customRecord)
+      );
+      const targetConflict = (dataRef.current.syncConflicts || []).find((c) => c.id === conflictId);
+      if (targetConflict) {
+        void recordSyncConflictInCloud({
+          id: targetConflict.id,
+          table: targetConflict.table,
+          recordId: targetConflict.recordId,
+          recordLabel: targetConflict.recordLabel,
+          conflictType: targetConflict.conflictType,
+          localDeviceId: targetConflict.localDeviceId,
+          remoteDeviceId: targetConflict.remoteDeviceId,
+          status: 'resolved',
+          resolution: choice
         });
-        setLastSyncTime(new Date().toLocaleTimeString('ar-YE'));
-      } catch (e) {
-        // Fallback silently if network offline
       }
-    }, 250);
+      setData(resolvedState);
+      showNotification('تمت معالجة التعارض وحفظ القرار المختار بنجاح.', 'success');
+    },
+    [recordSyncConflictInCloud]
+  );
 
-    return () => clearTimeout(timer);
-  }, [data, hasInitializedFromServer]);
-
-  // Real-time SSE stream listener: receives instant sync updates whenever ANY phone or laptop pushes changes
+  // Firebase Firestore Real-time Sync & Initial Cloud-First Bootstrap
   useEffect(() => {
-    let es: EventSource | null = null;
-    let reconnectTimer: any = null;
-
-    const setupSSE = () => {
-      try {
-        es = new EventSource('/api/sync/stream');
-
-        es.onopen = () => {
-          setRealtimeStatus('connected');
-        };
-
-        es.onmessage = (e) => {
-          try {
-            if (!e.data || e.data.startsWith(':')) return;
-            const payload = JSON.parse(e.data);
-            if (payload.type === 'sync_update') {
-              const currentDev = getOrCreateCurrentDevice();
-              // If another phone or laptop pushed an update, sync immediately
-              if (!payload.originDeviceId || payload.originDeviceId !== currentDev.deviceId) {
-                syncWithServer();
-              }
-            }
-          } catch (err) {
-            // ignore non-json
-          }
-        };
-
-        es.onerror = () => {
-          setRealtimeStatus('disconnected');
-          es?.close();
-          reconnectTimer = setTimeout(setupSSE, 3000);
-        };
-      } catch (err) {
-        setRealtimeStatus('offline');
-        reconnectTimer = setTimeout(setupSSE, 5000);
-      }
-    };
-
-    setupSSE();
-
-    return () => {
-      if (es) es.close();
-      if (reconnectTimer) clearTimeout(reconnectTimer);
-    };
-  }, []);
-
-  // Firebase Firestore Real-time Sync & Initial Cloud Reconciliation
-  useEffect(() => {
-    if (!firebaseUser || !hasInitializedFromServer) {
+    if (!firebaseUser || !sessionAuthorized) {
+      setHasInitializedFromCloud(false);
+      lastAppliedCloudRevRef.current = 0;
+      baseSnapshotRef.current = null;
       return;
     }
 
@@ -878,132 +1187,16 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const safeDevId = currentDev.deviceId.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 128);
     let isCancelled = false;
 
-    const applyCloudSnapshot = async (forcePull: boolean = false) => {
-      try {
-        const cloudRes = await loadStoreFromCloud();
-        if (isCancelled) return;
-
-        if (!cloudRes || !cloudRes.dataJson) {
-          // Seed Firestore on first login with current verified local/server state
-          const currentSnapshot = dataRef.current;
-          if (currentSnapshot && currentSnapshot.tables) {
-            await saveStoreToCloud(
-              JSON.stringify(currentSnapshot),
-              'تهيئة ومزامنة بيانات المتجر إلى Firebase Firestore',
-              {
-                customersCount: currentSnapshot.tables.customers?.length || 0,
-                ordersCount: currentSnapshot.tables.orders?.length || 0,
-                expensesCount: currentSnapshot.tables.expenses?.length || 0,
-                journalEntriesCount: currentSnapshot.tables.journalEntries?.length || 0
-              },
-              currentDev.deviceId
-            );
-          }
-          return;
-        }
-
-        if (!forcePull && cloudRes.revision <= lastAppliedCloudRevRef.current) {
-          return;
-        }
-
-        const parsed = JSON.parse(cloudRes.dataJson);
-        if (!parsed || !parsed.tables) return;
-
-        const cloudCleaned = sanitizeAndReconcileJournalEntries(parsed);
-        lastAppliedCloudRevRef.current = cloudRes.revision;
-
-        // Merge any local-only records created offline before adopting cloud snapshot
-        suppressCloudPushRef.current = true;
-        setData(prev => {
-          if (!prev || !prev.tables) {
-            try {
-              localStorage.setItem(STORAGE_KEY, JSON.stringify(cloudCleaned));
-            } catch {}
-            return cloudCleaned;
-          }
-
-          const cloudOrderIds = new Set((cloudCleaned.tables.orders || []).map(o => o.id));
-          const localOnlyOrders = (prev.tables.orders || []).filter(o => !cloudOrderIds.has(o.id));
-
-          const cloudPaymentIds = new Set((cloudCleaned.tables.payments || []).map(p => p.id));
-          const localOnlyPayments = (prev.tables.payments || []).filter(p => !cloudPaymentIds.has(p.id));
-
-          const cloudCustomerIds = new Set((cloudCleaned.tables.customers || []).map(c => c.id));
-          const localOnlyCustomers = (prev.tables.customers || []).filter(c => !cloudCustomerIds.has(c.id));
-
-          const cloudExpenseIds = new Set((cloudCleaned.tables.expenses || []).map(e => e.id));
-          const localOnlyExpenses = (prev.tables.expenses || []).filter(e => !cloudExpenseIds.has(e.id));
-
-          const hasLocalAdditions =
-            localOnlyOrders.length > 0 ||
-            localOnlyPayments.length > 0 ||
-            localOnlyCustomers.length > 0 ||
-            localOnlyExpenses.length > 0;
-
-          const nextState = hasLocalAdditions
-            ? sanitizeAndReconcileJournalEntries({
-                ...cloudCleaned,
-                tables: {
-                  ...cloudCleaned.tables,
-                  orders: [...localOnlyOrders, ...(cloudCleaned.tables.orders || [])],
-                  payments: [...localOnlyPayments, ...(cloudCleaned.tables.payments || [])],
-                  customers: [...localOnlyCustomers, ...(cloudCleaned.tables.customers || [])],
-                  expenses: [...localOnlyExpenses, ...(cloudCleaned.tables.expenses || [])]
-                }
-              })
-            : cloudCleaned;
-
-          try {
-            localStorage.setItem(STORAGE_KEY, JSON.stringify(nextState));
-          } catch {}
-
-          // Keep Express server store synchronized too
-          setTimeout(async () => {
-            try {
-              await fetch('/api/sync/push', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ data: nextState, device: currentDev })
-              });
-            } catch {}
-          }, 120);
-
-          if (hasLocalAdditions) {
-            setTimeout(() => {
-              suppressCloudPushRef.current = false;
-            }, 300);
-          }
-
-          return nextState;
-        });
-
-        setLastSyncTime(new Date().toLocaleTimeString('ar-YE'));
-        setLastRealtimeEvent({
-          table: 'Firebase Firestore',
-          eventType: 'SYNC_PULL',
-          time: new Date().toLocaleTimeString('ar-YE')
-        });
-        setRealtimeStatus('connected');
-      } catch (err) {
-        console.warn('Firestore initial/remote sync notice:', err);
-      } finally {
-        setTimeout(() => {
-          suppressCloudPushRef.current = false;
-        }, 600);
-      }
-    };
-
-    void applyCloudSnapshot(true);
+    void applyAndReconcileCloud({ allowSeedIfEmpty: true });
 
     const unsubscribe = subscribeToCloudStore((manifest) => {
       if (isCancelled) return;
       setRealtimeStatus('connected');
       if (
         manifest.revision > lastAppliedCloudRevRef.current &&
-        manifest.originDeviceId &&
-        manifest.originDeviceId !== safeDevId
+        (!manifest.originDeviceId || manifest.originDeviceId !== safeDevId)
       ) {
-        void applyCloudSnapshot(true);
+        void applyAndReconcileCloud();
       }
     });
 
@@ -1011,71 +1204,72 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       isCancelled = true;
       unsubscribe();
     };
-  }, [firebaseUser, hasInitializedFromServer, loadStoreFromCloud, saveStoreToCloud, subscribeToCloudStore]);
+  }, [firebaseUser, sessionAuthorized, subscribeToCloudStore]);
 
-  // Auto-push local mutations to Firebase Firestore (debounced) when unlocked
+  // Persist local cache & trigger atomic transactional cloud push on genuine local mutations
   useEffect(() => {
-    if (!firebaseUser || !hasInitializedFromServer) {
+    // Only persist to localStorage once verified Cloud data exists so empty/pre-cloud shell never overwrites cloud cache
+    if (Number(data?.cloudRevision || 0) > 0) {
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+      } catch (e) {
+        console.warn('Could not persist data to localStorage', e);
+      }
+    }
+
+    if (!firebaseUser || !sessionAuthorized || !hasInitializedFromCloud) {
       return;
     }
     if (suppressCloudPushRef.current) {
+      prevStampedSnapshotRef.current = data;
       return;
     }
 
-    const timer = setTimeout(async () => {
-      if (suppressCloudPushRef.current) return;
+    // Track unsynced local mutation cleanly across reloads / offline intervals
+    setPendingSyncCount((prev) => {
+      const next = prev + 1;
       try {
-        const currentDev = getOrCreateCurrentDevice();
-        const safeDevId = currentDev.deviceId.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 128);
-        lastAppliedCloudRevRef.current = Date.now();
-        await saveStoreToCloud(
-          JSON.stringify(data),
-          'مزامنة تلقائية فورية للنظام',
-          {
-            customersCount: data.tables.customers?.length || 0,
-            ordersCount: data.tables.orders?.length || 0,
-            expensesCount: data.tables.expenses?.length || 0,
-            journalEntriesCount: data.tables.journalEntries?.length || 0
-          },
-          safeDevId
-        );
-      } catch (err) {
-        console.warn('Firestore auto-push notice:', err);
-      }
-    }, 1800);
+        localStorage.setItem('topstore_pending_sync_v1', String(next));
+      } catch {}
+      return next;
+    });
+
+    const timer = setTimeout(() => {
+      if (suppressCloudPushRef.current) return;
+      void pushStateToCloudWithMerge(data);
+    }, 900);
 
     return () => clearTimeout(timer);
-  }, [data, firebaseUser, hasInitializedFromServer, saveStoreToCloud]);
+  }, [data, firebaseUser, sessionAuthorized, hasInitializedFromCloud, pushStateToCloudWithMerge]);
 
-  // Initial pull and periodic 4-second heartbeat sync for instant cross-device mobile/laptop lockstep
+  // Online/Offline & Tab Visibility listeners for automatic recovery without duplicate commits
   useEffect(() => {
-    syncWithServer();
-
-    // Fast 4-second heartbeat poll ensures immediate sync even if SSE is interrupted
-    const interval = setInterval(() => {
-      syncWithServer();
-    }, 4000);
-
-    // Sync immediately when window gets focus or tab becomes visible (e.g. mobile app foregrounded)
-    const onFocus = () => syncWithServer();
-    const onVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
-        syncWithServer();
+    const handleOnline = () => {
+      setRealtimeStatus('connected');
+      if (firebaseUser && sessionAuthorized) {
+        void forceSyncNow();
       }
     };
-    const onOnline = () => syncWithServer();
+    const handleOffline = () => {
+      setSyncStatus('offline');
+      setRealtimeStatus('offline');
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible' && firebaseUser && sessionAuthorized) {
+        void applyAndReconcileCloud();
+      }
+    };
 
-    window.addEventListener('focus', onFocus);
-    document.addEventListener('visibilitychange', onVisibilityChange);
-    window.addEventListener('online', onOnline);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    document.addEventListener('visibilitychange', handleVisibility);
 
     return () => {
-      clearInterval(interval);
-      window.removeEventListener('focus', onFocus);
-      document.removeEventListener('visibilitychange', onVisibilityChange);
-      window.removeEventListener('online', onOnline);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+      document.removeEventListener('visibilitychange', handleVisibility);
     };
-  }, []);
+  }, [firebaseUser, sessionAuthorized, forceSyncNow, applyAndReconcileCloud]);
 
   // Quick settings dictionary
   const settings = useMemo(() => {
@@ -1093,9 +1287,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const customers = data.tables.customers || [];
   const accounts = data.tables.accounts || [];
   const paymentMethods = data.tables.paymentMethods || [];
-  const rawPayments = (data.tables.payments && data.tables.payments.length > 0)
-    ? data.tables.payments
-    : (INITIAL_DATA.tables.payments || []);
+  const rawPayments = data.tables.payments || [];
 
   const payments = useMemo(() => {
     return rawPayments.map((p, idx) => ({
@@ -1196,18 +1388,16 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const owners = data.tables.owners || [];
   const assistantLogs = data.tables.assistantLogs || [];
   const auditLogs = data.tables.auditLogs || [];
-  const marketingCampaigns = data.tables.marketingCampaigns || INITIAL_DATA.tables.marketingCampaigns || [];
-  const marketingChannels = data.tables.marketingChannels || INITIAL_DATA.tables.marketingChannels || [];
-  const discountCodes = data.tables.discountCodes || INITIAL_DATA.tables.discountCodes || [];
-  const marketingBudgets = data.tables.marketingBudgets || INITIAL_DATA.tables.marketingBudgets || [];
-  const referrals = data.tables.referrals || INITIAL_DATA.tables.referrals || [];
+  const marketingCampaigns = data.tables.marketingCampaigns || [];
+  const marketingChannels = data.tables.marketingChannels || [];
+  const discountCodes = data.tables.discountCodes || [];
+  const marketingBudgets = data.tables.marketingBudgets || [];
+  const referrals = data.tables.referrals || [];
   const purchaseBatches = useMemo<PurchaseBatch[]>(() => {
-    const raw: any[] = data.tables.purchaseBatches && data.tables.purchaseBatches.length > 0
-      ? data.tables.purchaseBatches
-      : (INITIAL_DATA.tables.purchaseBatches || []);
+    const raw: any[] = data.tables.purchaseBatches || [];
 
     const batchOrdersMap: Record<number, number[]> = {};
-    const batchOrdersList: any[] = (data.tables as any).purchaseBatchOrders || (INITIAL_DATA.tables as any).purchaseBatchOrders || [];
+    const batchOrdersList: any[] = (data.tables as any).purchaseBatchOrders || [];
     batchOrdersList.forEach((pbo: any) => {
       if (!batchOrdersMap[pbo.purchaseBatchId]) batchOrdersMap[pbo.purchaseBatchId] = [];
       if (pbo.orderId && !batchOrdersMap[pbo.purchaseBatchId].includes(pbo.orderId)) {
@@ -1259,18 +1449,12 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     });
   }, [data.tables.purchaseBatches, (data.tables as any).purchaseBatchOrders, rawOrders, accounts]);
   const installmentPlans = data.tables.installmentPlans || [];
-  const couriers = data.tables.couriers || INITIAL_DATA.tables.couriers || [];
+  const couriers = data.tables.couriers || [];
   const deliveryTrips = data.tables.deliveryTrips || [];
-  const deliveryOrders: DeliveryOrder[] = (data.tables.deliveryOrders && data.tables.deliveryOrders.length > 0)
-    ? data.tables.deliveryOrders
-    : (INITIAL_DATA.tables.deliveryOrders || []);
-  const courierSettlements: CourierSettlement[] = (data.tables.courierSettlements && data.tables.courierSettlements.length > 0)
-    ? data.tables.courierSettlements
-    : (INITIAL_DATA.tables.courierSettlements || []);
-  const deliveryCashCollections: DeliveryCashCollection[] = (data.tables.deliveryCashCollections && data.tables.deliveryCashCollections.length > 0)
-    ? data.tables.deliveryCashCollections
-    : (INITIAL_DATA.tables.deliveryCashCollections || []);
-  const workers = data.tables.workers || INITIAL_DATA.tables.workers || [];
+  const deliveryOrders: DeliveryOrder[] = data.tables.deliveryOrders || [];
+  const courierSettlements: CourierSettlement[] = data.tables.courierSettlements || [];
+  const deliveryCashCollections: DeliveryCashCollection[] = data.tables.deliveryCashCollections || [];
+  const workers = data.tables.workers || [];
   const chartAccounts = data.tables.chartAccounts && data.tables.chartAccounts.length > 0 ? data.tables.chartAccounts : DEFAULT_CHART_OF_ACCOUNTS;
   const fiscalPeriods = data.tables.fiscalPeriods && data.tables.fiscalPeriods.length > 0 ? data.tables.fiscalPeriods : DEFAULT_FISCAL_PERIODS;
   const fiscalYears = data.tables.fiscalYears && data.tables.fiscalYears.length > 0 ? data.tables.fiscalYears : DEFAULT_FISCAL_YEARS;
@@ -2395,12 +2579,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const shouldSyncToDeliverySystem = Boolean(p.courierId || (isFinalPayment && activeDeliveryTarget));
 
       // 2. Sync order to Delivery Orders (نظام الموصلين) & update Courier balances
-      const currentDeliveryOrders = prev.tables.deliveryOrders && prev.tables.deliveryOrders.length > 0
-        ? prev.tables.deliveryOrders
-        : (INITIAL_DATA.tables.deliveryOrders || []);
-      const currentCouriers = prev.tables.couriers && prev.tables.couriers.length > 0
-        ? prev.tables.couriers
-        : (INITIAL_DATA.tables.couriers || []);
+      const currentDeliveryOrders = prev.tables.deliveryOrders || [];
+      const currentCouriers = prev.tables.couriers || [];
 
       let nextDeliveryOrders = currentDeliveryOrders;
       let nextCouriers = currentCouriers;
@@ -6316,7 +6496,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       ...prev,
       tables: {
         ...prev.tables,
-        workers: [newWorker, ...(prev.tables.workers || INITIAL_DATA.tables.workers || [])]
+        workers: [newWorker, ...(prev.tables.workers || [])]
       }
     }));
 
@@ -6330,7 +6510,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       ...prev,
       tables: {
         ...prev.tables,
-        workers: (prev.tables.workers || INITIAL_DATA.tables.workers || []).map(w => w.id === updated.id ? updated : w)
+        workers: (prev.tables.workers || []).map(w => w.id === updated.id ? updated : w)
       }
     }));
     addAuditLog('UPDATE', 'worker', `تم تحديث بيانات العامل: ${updated.name}`, updated.id);
@@ -6338,12 +6518,12 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const deleteWorker = (id: number) => {
-    const target = (data.tables.workers || INITIAL_DATA.tables.workers || []).find(w => w.id === id);
+    const target = (data.tables.workers || []).find(w => w.id === id);
     setData(prev => ({
       ...prev,
       tables: {
         ...prev.tables,
-        workers: (prev.tables.workers || INITIAL_DATA.tables.workers || []).filter(w => w.id !== id)
+        workers: (prev.tables.workers || []).filter(w => w.id !== id)
       }
     }));
     addAuditLog('DELETE', 'worker', `تم حذف العامل #${id}`, id);
@@ -6787,12 +6967,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       : null;
 
     setData(prev => {
-      const currentCouriers = prev.tables.couriers && prev.tables.couriers.length > 0
-        ? prev.tables.couriers
-        : (INITIAL_DATA.tables.couriers || []);
-      const currentDeliveries = prev.tables.deliveryOrders && prev.tables.deliveryOrders.length > 0
-        ? prev.tables.deliveryOrders
-        : (INITIAL_DATA.tables.deliveryOrders || []);
+      const currentCouriers = prev.tables.couriers || [];
+      const currentDeliveries = prev.tables.deliveryOrders || [];
 
       const updatedCouriers = currentCouriers.map(c => {
         if (c.id !== orderData.courierId) return c;
@@ -6899,12 +7075,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
 
     setData(prev => {
-      const currentCouriers = prev.tables.couriers && prev.tables.couriers.length > 0
-        ? prev.tables.couriers
-        : (INITIAL_DATA.tables.couriers || []);
-      const currentDeliveries = prev.tables.deliveryOrders && prev.tables.deliveryOrders.length > 0
-        ? prev.tables.deliveryOrders
-        : (INITIAL_DATA.tables.deliveryOrders || []);
+      const currentCouriers = prev.tables.couriers || [];
+      const currentDeliveries = prev.tables.deliveryOrders || [];
 
       const updatedCouriers = currentCouriers.map(c => {
         // If courier changed, revert from old courier and apply to new courier
@@ -7053,12 +7225,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       : 0;
 
     setData(prev => {
-      const currentCouriers = prev.tables.couriers && prev.tables.couriers.length > 0
-        ? prev.tables.couriers
-        : (INITIAL_DATA.tables.couriers || []);
-      const currentDeliveries = prev.tables.deliveryOrders && prev.tables.deliveryOrders.length > 0
-        ? prev.tables.deliveryOrders
-        : (INITIAL_DATA.tables.deliveryOrders || []);
+      const currentCouriers = prev.tables.couriers || [];
+      const currentDeliveries = prev.tables.deliveryOrders || [];
 
       const updatedCouriers = currentCouriers.map(c => {
         if (c.id !== delivery.courierId) return c;
@@ -7137,12 +7305,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const prevCustody = wasCash ? (Number(delivery.custodyRecordedAmount) || Number(delivery.deliveryFee) || 0) : 0;
 
     setData(prev => {
-      const currentCouriers = prev.tables.couriers && prev.tables.couriers.length > 0
-        ? prev.tables.couriers
-        : (INITIAL_DATA.tables.couriers || []);
-      const currentDeliveries = prev.tables.deliveryOrders && prev.tables.deliveryOrders.length > 0
-        ? prev.tables.deliveryOrders
-        : (INITIAL_DATA.tables.deliveryOrders || []);
+      const currentCouriers = prev.tables.couriers || [];
+      const currentDeliveries = prev.tables.deliveryOrders || [];
 
       const updatedCouriers = currentCouriers.map(c => {
         if (c.id !== delivery.courierId) return c;
@@ -8616,15 +8780,16 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const restoreCompleteInitialData = () => {
-    setData(INITIAL_DATA);
     try {
       if (typeof window !== 'undefined' && window.localStorage) {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(INITIAL_DATA));
+        localStorage.removeItem('topstore_pending_sync_v1');
       }
-    } catch (e) {
-      console.error('Failed to save complete data to storage', e);
-    }
-    showNotification('تم استرجاع وتثبيت كافة بيانات النظام والمحاسبة بنجاح (43 عميل، 49 طلبية، 139 مصروف، 318 قيد يومية)', 'success');
+    } catch {}
+    setPendingSyncCount(0);
+    baseSnapshotRef.current = null;
+    lastAppliedCloudRevRef.current = 0;
+    void applyAndReconcileCloud();
+    showNotification('جارٍ سحب واعتماد أحدث نسخة كاملة من قاعدة البيانات السحابية Cloud Firestore...', 'success');
   };
 
   const purgeAllDataToEmpty = () => {
@@ -8830,8 +8995,15 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         isSyncing,
         lastSyncTime,
         syncWithServer,
+        forceSyncNow,
         realtimeStatus,
         lastRealtimeEvent,
+        syncStatus,
+        syncError,
+        pendingSyncCount,
+        hasInitializedFromCloud,
+        syncConflicts,
+        resolveSyncConflict,
         chartAccounts,
         fiscalPeriods,
         fiscalYears,

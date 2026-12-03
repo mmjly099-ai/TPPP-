@@ -755,11 +755,53 @@ export interface PurchaseBatch {
   createdAt: string;
 }
 
+export type SyncStatusState =
+  | 'connected'
+  | 'loading'
+  | 'syncing'
+  | 'synced'
+  | 'offline'
+  | 'conflict'
+  | 'error';
+
+export type SyncAuthRole = 'owner' | 'manager' | 'accountant' | 'cashier' | 'viewer';
+
+export interface SyncTombstone {
+  table: string;
+  recordId: string | number;
+  deletedAt: string;
+  deletedByDeviceId: string;
+}
+
+export interface SyncConflictRecord {
+  id: string;
+  table: string;
+  tableLabel: string;
+  recordId: string | number;
+  recordLabel: string;
+  conflictType: 'concurrent_edit' | 'edit_vs_delete';
+  baseRecord: any;
+  localRecord: any;
+  remoteRecord: any;
+  localDeviceId: string;
+  remoteDeviceId: string;
+  detectedAt: string;
+  status: 'pending' | 'resolved';
+  resolution?: 'local' | 'remote' | 'merged';
+  resolvedAt?: string;
+}
+
 export interface TopStoreBackup {
   format: string;
   version: number;
   datasetId?: string;
   createdAt: string;
+  cloudRevision?: number;
+  activeVersionId?: string;
+  checksum?: string;
+  lastModifiedByDeviceId?: string;
+  syncTombstones?: SyncTombstone[];
+  syncConflicts?: SyncConflictRecord[];
   tables: {
     appSettings: AppSetting[];
     customers: Customer[];
@@ -800,3 +842,4 @@ export interface TopStoreBackup {
     idempotencyRecords?: IdempotencyRecord[];
   };
 }
+

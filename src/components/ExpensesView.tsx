@@ -321,7 +321,8 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({ onOpenNewExpense, on
                   const amt = parseFloat(String(expense.amount || 0));
                   const expNum = String(expense.expenseNumber || `EXP-${expense.id}`);
                   const isLogistics = expense.category === 'شحن ونقل لوجستي' || expense.category === 'شحن' || expNum.startsWith('EXP-SHP-');
-                  const dateStr = expense.createdAt ? new Date(expense.createdAt).toLocaleDateString('ar-YE') : '-';
+                  const rawExpDate = (expense as any).expenseDate || expense.createdAt;
+                  const dateStr = rawExpDate ? new Date(rawExpDate).toLocaleDateString('ar-YE') : '-';
 
                   return (
                     <tr key={`expense-${expense.id}-${expNum}`} className={`hover:bg-slate-50/70 transition-colors ${isLogistics ? 'bg-purple-50/15' : ''}`}>
