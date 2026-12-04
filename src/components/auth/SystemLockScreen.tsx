@@ -82,11 +82,19 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) 
     let usedFallbackVerifier = false;
 
     try {
-      const res = await fetch('/api/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: trimmed, role: selectedRole })
-      });
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timeoutId = controller ? setTimeout(() => controller.abort(), 2500) : null;
+      let res: Response;
+      try {
+        res = await fetch('/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ password: trimmed, role: selectedRole }),
+          ...(controller ? { signal: controller.signal } : {})
+        });
+      } finally {
+        if (timeoutId) clearTimeout(timeoutId);
+      }
 
       const contentType = res.headers.get('content-type') || '';
       const json = contentType.includes('application/json') ? await res.json().catch(() => null) : null;
@@ -106,7 +114,7 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) 
         usedFallbackVerifier = true;
       }
     } catch {
-      // Network error / offline PWA / sleeping backend -> fallback to WebCrypto proof verifier
+      // Network error / timeout / offline PWA / sleeping backend -> fallback to WebCrypto proof verifier
       usedFallbackVerifier = true;
     }
 

@@ -689,20 +689,22 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const prevStampedSnapshotRef = React.useRef<TopStoreBackup | null>(data);
   const dataRef = React.useRef<TopStoreBackup>(data);
   const isPushingCloudRef = React.useRef(false);
+  const inFlightCloudSyncRef = React.useRef<Promise<void> | null>(null);
+  const pendingManifestRevRef = React.useRef<number>(0);
+  const lastVisibilitySyncRef = React.useRef<number>(0);
 
   useEffect(() => {
     dataRef.current = data;
   }, [data]);
 
-  const persistLocalMirror = React.useCallback(async (snapshot: TopStoreBackup, rev?: number) => {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(snapshot));
-    } catch {}
+  const persistLocalMirror = React.useCallback((snapshot: TopStoreBackup, rev?: number) => {
     const authSess = getAuthSession();
     if (!authSess?.token) return;
-    try {
+    setTimeout(() => {
+      const activeSess = getAuthSession();
+      if (!activeSess?.token) return;
       const dev = getOrCreateCurrentDevice();
-      await fetch('/api/sync/push', {
+      void fetch('/api/sync/push', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -714,10 +716,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           cloudRevision: rev || snapshot.cloudRevision,
           forceMirror: true
         })
+      }).catch(() => {
+        // Offline mirror failure is non-fatal when Cloud Firestore is authoritative
       });
-    } catch {
-      // Offline mirror failure is non-fatal when Cloud Firestore is authoritative
-    }
+    }, 1200);
   }, []);
 
   const syncConflicts = useMemo(() => {
@@ -733,211 +735,326 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         return;
       }
 
-      const currentDev = getOrCreateCurrentDevice();
-      const safeDevId = currentDev.deviceId.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 128);
-      setIsSyncing(true);
-      setSyncStatus('loading');
-      setSyncError(null);
+      if (inFlightCloudSyncRef.current) {
+        return await inFlightCloudSyncRef.current;
+      }
 
-      try {
-        const cloudRes = await loadStoreFromCloud();
-        if (!cloudRes || !cloudRes.dataJson) {
-          if (options?.allowSeedIfEmpty) {
-            const authSess = getAuthSession();
-            if (authSess?.token) {
-              // Check authenticated server mirror before initializing empty cloud
-              try {
-                const res = await fetch(`/api/sync/pull?deviceId=${encodeURIComponent(safeDevId)}`, {
-                  headers: getAuthHeaders()
-                });
-                if (res.ok) {
-                  const json = await res.json();
-                  if (json?.success && json.data?.tables) {
-                    const cleaned = sanitizeAndReconcileJournalEntries(json.data);
-                    suppressCloudPushRef.current = true;
-                    prevStampedSnapshotRef.current = cleaned;
-                    setData(cleaned);
-                    setTimeout(() => {
-                      suppressCloudPushRef.current = false;
-                    }, 300);
-                  }
-                }
-              } catch {}
-            }
-          }
-          setHasInitializedFromCloud(true);
-          setSyncStatus('connected');
-          return;
-        }
+      const run = async () => {
+        const currentDev = getOrCreateCurrentDevice();
+        const safeDevId = currentDev.deviceId.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 128);
+        setIsSyncing(true);
+        setSyncStatus('loading');
+        setSyncError(null);
 
-        const parsed = JSON.parse(cloudRes.dataJson);
-        if (!parsed || !parsed.tables) {
-          throw new Error('البيانات المستلمة من Cloud Firestore غير صالحة.');
-        }
-
-        const cloudCleaned = sanitizeAndReconcileJournalEntries({
-          ...parsed,
-          cloudRevision: cloudRes.revision,
-          activeVersionId: cloudRes.activeVersionId,
-          checksum: cloudRes.checksum
-        });
-
-        const localCurrent = dataRef.current;
-        const localHasVerifiedCloudBase = Number(localCurrent?.cloudRevision || 0) > 0;
-        const hasOfflinePending =
-          localHasVerifiedCloudBase &&
-          (pendingSyncCount > 0 ||
-            (typeof localStorage !== 'undefined' &&
-              Number(localStorage.getItem('topstore_pending_sync_v1') || 0) > 0));
-
-        const isFirstCloudLoad = !hasInitializedFromCloud && lastAppliedCloudRevRef.current === 0;
-
-        let nextState: TopStoreBackup = cloudCleaned;
-        let needsCloudRepush = false;
-        let detectedConflicts: SyncConflictRecord[] = [];
-        let rescuedAnyDelta = false;
-
-        if (!localHasVerifiedCloudBase || (isFirstCloudLoad && !hasOfflinePending)) {
-          // Pure Cloud-First bootstrap: Cloud Firestore is Single Source of Truth!
-          nextState = cloudCleaned;
-        } else if (baseSnapshotRef.current || hasOfflinePending) {
-          const mergeRes = mergeStoreStatesThreeWay(
-            baseSnapshotRef.current || { ...cloudCleaned, cloudRevision: localCurrent.cloudRevision },
-            localCurrent,
-            cloudCleaned,
-            safeDevId
-          );
-          nextState = sanitizeAndReconcileJournalEntries({
-            ...mergeRes.mergedState,
-            cloudRevision: cloudRes.revision,
-            activeVersionId: cloudRes.activeVersionId
-          });
-          detectedConflicts = mergeRes.newConflicts;
-          needsCloudRepush = mergeRes.hadLocalAdditionsOrEdits && detectedConflicts.length === 0;
-        }
-
-        // Non-destructively merge any rescued post-cloud local records (from v4 cache) if strictly newer than cloud
         try {
-          const rescuedRaw = typeof localStorage !== 'undefined' ? localStorage.getItem(RESCUE_V4_KEY) : null;
-          if (rescuedRaw) {
-            const rescuedDelta = JSON.parse(rescuedRaw);
-            const cloudCutoff = cloudRes.updatedAtIso || CLOUD_FLOOR_ISO;
-            const updatedTables: any = { ...nextState.tables };
-            for (const tKey of RESCUABLE_TABLES) {
-              const deltaRows = Array.isArray(rescuedDelta?.[tKey]) ? rescuedDelta[tKey] : [];
-              if (deltaRows.length === 0) continue;
-              const existingRows = Array.isArray(updatedTables[tKey]) ? updatedTables[tKey] : [];
-              const existingIds = new Set(existingRows.map((r: any) => String(r?.id)));
-              const toAppend = deltaRows.filter((r: any) => {
-                const ts = String(r?._updatedAt || r?.updatedAt || r?.createdAt || '');
-                return r?.id !== undefined && !existingIds.has(String(r.id)) && ts > cloudCutoff;
-              });
-              if (toAppend.length > 0) {
-                updatedTables[tKey] = [...toAppend, ...existingRows];
-                rescuedAnyDelta = true;
+          const localCurrent = dataRef.current;
+          const localRev = Number(localCurrent?.cloudRevision || 0);
+          const localHasVerifiedCloudBase = localRev > 0;
+          const hasOfflinePending =
+            localHasVerifiedCloudBase &&
+            (pendingSyncCount > 0 ||
+              (typeof localStorage !== 'undefined' &&
+                Number(localStorage.getItem('topstore_pending_sync_v1') || 0) > 0));
+
+          const knownCache =
+            localHasVerifiedCloudBase && !hasOfflinePending && localCurrent?.checksum && localCurrent?.tables?.customers
+              ? { revision: localRev, checksum: localCurrent.checksum }
+              : undefined;
+
+          const cloudRes = await loadStoreFromCloud(knownCache);
+          if (!cloudRes) {
+            if (options?.allowSeedIfEmpty) {
+              const authSess = getAuthSession();
+              if (authSess?.token) {
+                try {
+                  const res = await fetch(`/api/sync/pull?deviceId=${encodeURIComponent(safeDevId)}`, {
+                    headers: getAuthHeaders()
+                  });
+                  if (res.ok) {
+                    const json = await res.json();
+                    if (json?.success && json.data?.tables) {
+                      const cleaned = sanitizeAndReconcileJournalEntries(json.data);
+                      suppressCloudPushRef.current = true;
+                      prevStampedSnapshotRef.current = cleaned;
+                      setData(cleaned);
+                      setTimeout(() => {
+                        suppressCloudPushRef.current = false;
+                      }, 300);
+                    }
+                  }
+                } catch {}
               }
             }
-            if (rescuedAnyDelta) {
-              nextState = sanitizeAndReconcileJournalEntries({
-                ...nextState,
-                tables: updatedTables
-              });
-              needsCloudRepush = true;
-            } else {
-              localStorage.removeItem(RESCUE_V4_KEY);
-            }
+            setHasInitializedFromCloud(true);
+            setSyncStatus('connected');
+            return;
           }
-        } catch {
-          // Ignore malformed rescue payload
-        }
 
-        baseSnapshotRef.current = cloudCleaned;
-        lastAppliedCloudRevRef.current = cloudRes.revision;
-        prevStampedSnapshotRef.current = nextState;
-
-        suppressCloudPushRef.current = true;
-        setData(nextState);
-        void persistLocalMirror(nextState, cloudRes.revision);
-
-        if (detectedConflicts.length > 0) {
-          detectedConflicts.forEach((c) => {
-            void recordSyncConflictInCloud(c);
-          });
-          setSyncStatus('conflict');
-          showNotification(
-            `تم اكتشاف ${detectedConflicts.length} تعارض أثناء دمج تعديلات جهازين. يرجى مراجعته في شاشة المزامنة.`,
-            'warning'
-          );
-        } else if (needsCloudRepush) {
-          const repushRes = await saveStoreToCloud(
-            JSON.stringify(nextState),
-            'دمج ومزامنة تعديلات متزامنة عبر 3-Way Merge',
-            {
-              customersCount: nextState.tables.customers?.length || 0,
-              ordersCount: nextState.tables.orders?.length || 0,
-              expensesCount: nextState.tables.expenses?.length || 0,
-              journalEntriesCount: nextState.tables.journalEntries?.length || 0
-            },
-            safeDevId,
-            {
-              expectedBaseRevision: cloudRes.revision,
-              tombstonesCount: nextState.syncTombstones?.length || 0,
-              pendingConflictsCount: (nextState.syncConflicts || []).filter((c) => c.status === 'pending').length
+          // Fast path: local verified cache matches Cloud Firestore revision + checksum!
+          if (cloudRes.notModified) {
+            let hasRescuedDelta = false;
+            try {
+              const rescuedRaw = typeof localStorage !== 'undefined' ? localStorage.getItem(RESCUE_V4_KEY) : null;
+              if (rescuedRaw) {
+                const rescuedDelta = JSON.parse(rescuedRaw);
+                const cloudCutoff = cloudRes.updatedAtIso || CLOUD_FLOOR_ISO;
+                const updatedTables: any = { ...localCurrent.tables };
+                for (const tKey of RESCUABLE_TABLES) {
+                  const deltaRows = Array.isArray(rescuedDelta?.[tKey]) ? rescuedDelta[tKey] : [];
+                  if (deltaRows.length === 0) continue;
+                  const existingRows = Array.isArray(updatedTables[tKey]) ? updatedTables[tKey] : [];
+                  const existingIds = new Set(existingRows.map((r: any) => String(r?.id)));
+                  const toAppend = deltaRows.filter((r: any) => {
+                    const ts = String(r?._updatedAt || r?.updatedAt || r?.createdAt || '');
+                    return r?.id !== undefined && !existingIds.has(String(r.id)) && ts > cloudCutoff;
+                  });
+                  if (toAppend.length > 0) {
+                    updatedTables[tKey] = [...toAppend, ...existingRows];
+                    hasRescuedDelta = true;
+                  }
+                }
+                if (!hasRescuedDelta) {
+                  localStorage.removeItem(RESCUE_V4_KEY);
+                } else {
+                  const rescuedState = sanitizeAndReconcileJournalEntries({
+                    ...localCurrent,
+                    tables: updatedTables
+                  });
+                  baseSnapshotRef.current = localCurrent;
+                  lastAppliedCloudRevRef.current = cloudRes.revision;
+                  prevStampedSnapshotRef.current = rescuedState;
+                  suppressCloudPushRef.current = true;
+                  setData(rescuedState);
+                  const repushRes = await saveStoreToCloud(
+                    JSON.stringify(rescuedState),
+                    'دمج ومزامنة سجلات محلية أحدث',
+                    {
+                      customersCount: rescuedState.tables.customers?.length || 0,
+                      ordersCount: rescuedState.tables.orders?.length || 0,
+                      expensesCount: rescuedState.tables.expenses?.length || 0,
+                      journalEntriesCount: rescuedState.tables.journalEntries?.length || 0
+                    },
+                    safeDevId,
+                    {
+                      expectedBaseRevision: cloudRes.revision,
+                      tombstonesCount: rescuedState.syncTombstones?.length || 0,
+                      pendingConflictsCount: (rescuedState.syncConflicts || []).filter((c) => c.status === 'pending').length
+                    }
+                  );
+                  if (repushRes.ok && repushRes.revision) {
+                    baseSnapshotRef.current = { ...rescuedState, cloudRevision: repushRes.revision, checksum: repushRes.checksum };
+                    lastAppliedCloudRevRef.current = repushRes.revision;
+                    localStorage.removeItem(RESCUE_V4_KEY);
+                    showNotification('تم استرجاع ومزامنة السجلات المحلية الأحدث ودمجها مع السحابة بأمان.', 'success');
+                  }
+                  setHasInitializedFromCloud(true);
+                  setRealtimeStatus('connected');
+                  setSyncStatus(repushRes.ok ? 'synced' : 'error');
+                  setLastSyncTime(new Date().toLocaleTimeString('ar-YE'));
+                  return;
+                }
+              }
+            } catch {
+              // Ignore rescue parse issues
             }
-          );
-          if (repushRes.ok && repushRes.revision) {
-            baseSnapshotRef.current = { ...nextState, cloudRevision: repushRes.revision };
-            lastAppliedCloudRevRef.current = repushRes.revision;
+
+            baseSnapshotRef.current = localCurrent;
+            lastAppliedCloudRevRef.current = cloudRes.revision;
+            prevStampedSnapshotRef.current = localCurrent;
             setPendingSyncCount(0);
             try {
               localStorage.setItem('topstore_pending_sync_v1', '0');
-              if (rescuedAnyDelta) localStorage.removeItem(RESCUE_V4_KEY);
             } catch {}
-            setSyncStatus('synced');
+            const pendingCnt = (localCurrent.syncConflicts || []).filter((c) => c.status === 'pending').length;
+            setSyncStatus(pendingCnt > 0 ? 'conflict' : 'synced');
             setLastSyncTime(new Date().toLocaleTimeString('ar-YE'));
-            if (rescuedAnyDelta) {
-              showNotification('تم استرجاع ومزامنة السجلات المحلية الأحدث ودمجها مع السحابة بأمان.', 'success');
-            }
-          } else if (repushRes.status === 'offline') {
-            setSyncStatus('offline');
-          } else {
-            setSyncStatus('error');
-            setSyncError(repushRes.errorMessage || 'تعذر حفظ التعديلات المدمجة');
+            setHasInitializedFromCloud(true);
+            setRealtimeStatus('connected');
+            setLastRealtimeEvent({
+              table: 'Cloud Firestore',
+              eventType: 'SYNC_VERIFIED',
+              time: new Date().toLocaleTimeString('ar-YE')
+            });
+            return;
           }
-        } else {
-          setPendingSyncCount(0);
-          try {
-            localStorage.setItem('topstore_pending_sync_v1', '0');
-          } catch {}
-          const pendingCnt = (nextState.syncConflicts || []).filter((c) => c.status === 'pending').length;
-          setSyncStatus(pendingCnt > 0 ? 'conflict' : 'synced');
-          setLastSyncTime(new Date().toLocaleTimeString('ar-YE'));
-        }
 
-        setHasInitializedFromCloud(true);
-        setRealtimeStatus('connected');
-        setLastRealtimeEvent({
-          table: 'Cloud Firestore',
-          eventType: 'SYNC_VERIFIED',
-          time: new Date().toLocaleTimeString('ar-YE')
-        });
-      } catch (err: any) {
-        const msg = err instanceof Error ? err.message : String(err);
-        const isOffline =
-          msg.includes('offline') ||
-          msg.includes('network') ||
-          (typeof navigator !== 'undefined' && navigator.onLine === false);
-        setSyncError(msg);
-        setSyncStatus(isOffline ? 'offline' : 'error');
-        setRealtimeStatus(isOffline ? 'offline' : 'disconnected');
-        // Never mark hasInitializedFromCloud=true on failed initial cloud load;
-        // App.tsx Cloud Hydration Gate handles Retry or explicit cached-cloud offline view.
-      } finally {
-        setIsSyncing(false);
-        setTimeout(() => {
-          suppressCloudPushRef.current = false;
-        }, 450);
-      }
+          if (!cloudRes.dataJson && !cloudRes.parsedData) {
+            setHasInitializedFromCloud(true);
+            setSyncStatus('connected');
+            return;
+          }
+
+          const parsed = cloudRes.parsedData || JSON.parse(cloudRes.dataJson);
+          if (!parsed || !parsed.tables) {
+            throw new Error('البيانات المستلمة من Cloud Firestore غير صالحة.');
+          }
+
+          const cloudCleaned = sanitizeAndReconcileJournalEntries({
+            ...parsed,
+            cloudRevision: cloudRes.revision,
+            activeVersionId: cloudRes.activeVersionId,
+            checksum: cloudRes.checksum
+          });
+
+          const isFirstCloudLoad = !hasInitializedFromCloud && lastAppliedCloudRevRef.current === 0;
+
+          let nextState: TopStoreBackup = cloudCleaned;
+          let needsCloudRepush = false;
+          let detectedConflicts: SyncConflictRecord[] = [];
+          let rescuedAnyDelta = false;
+
+          if (!localHasVerifiedCloudBase || (isFirstCloudLoad && !hasOfflinePending)) {
+            // Pure Cloud-First bootstrap: Cloud Firestore is Single Source of Truth!
+            nextState = cloudCleaned;
+          } else if (baseSnapshotRef.current || hasOfflinePending) {
+            const mergeRes = mergeStoreStatesThreeWay(
+              baseSnapshotRef.current || { ...cloudCleaned, cloudRevision: localCurrent.cloudRevision },
+              localCurrent,
+              cloudCleaned,
+              safeDevId
+            );
+            nextState = sanitizeAndReconcileJournalEntries({
+              ...mergeRes.mergedState,
+              cloudRevision: cloudRes.revision,
+              activeVersionId: cloudRes.activeVersionId,
+              checksum: cloudRes.checksum
+            });
+            detectedConflicts = mergeRes.newConflicts;
+            needsCloudRepush = mergeRes.hadLocalAdditionsOrEdits && detectedConflicts.length === 0;
+          }
+
+          // Non-destructively merge any rescued post-cloud local records (from v4 cache) if strictly newer than cloud
+          try {
+            const rescuedRaw = typeof localStorage !== 'undefined' ? localStorage.getItem(RESCUE_V4_KEY) : null;
+            if (rescuedRaw) {
+              const rescuedDelta = JSON.parse(rescuedRaw);
+              const cloudCutoff = cloudRes.updatedAtIso || CLOUD_FLOOR_ISO;
+              const updatedTables: any = { ...nextState.tables };
+              for (const tKey of RESCUABLE_TABLES) {
+                const deltaRows = Array.isArray(rescuedDelta?.[tKey]) ? rescuedDelta[tKey] : [];
+                if (deltaRows.length === 0) continue;
+                const existingRows = Array.isArray(updatedTables[tKey]) ? updatedTables[tKey] : [];
+                const existingIds = new Set(existingRows.map((r: any) => String(r?.id)));
+                const toAppend = deltaRows.filter((r: any) => {
+                  const ts = String(r?._updatedAt || r?.updatedAt || r?.createdAt || '');
+                  return r?.id !== undefined && !existingIds.has(String(r.id)) && ts > cloudCutoff;
+                });
+                if (toAppend.length > 0) {
+                  updatedTables[tKey] = [...toAppend, ...existingRows];
+                  rescuedAnyDelta = true;
+                }
+              }
+              if (rescuedAnyDelta) {
+                nextState = sanitizeAndReconcileJournalEntries({
+                  ...nextState,
+                  tables: updatedTables
+                });
+                needsCloudRepush = true;
+              } else {
+                localStorage.removeItem(RESCUE_V4_KEY);
+              }
+            }
+          } catch {
+            // Ignore malformed rescue payload
+          }
+
+          baseSnapshotRef.current = cloudCleaned;
+          lastAppliedCloudRevRef.current = cloudRes.revision;
+          prevStampedSnapshotRef.current = nextState;
+
+          suppressCloudPushRef.current = true;
+          setData(nextState);
+          persistLocalMirror(nextState, cloudRes.revision);
+
+          if (detectedConflicts.length > 0) {
+            detectedConflicts.forEach((c) => {
+              void recordSyncConflictInCloud(c);
+            });
+            setSyncStatus('conflict');
+            showNotification(
+              `تم اكتشاف ${detectedConflicts.length} تعارض أثناء دمج تعديلات جهازين. يرجى مراجعته في شاشة المزامنة.`,
+              'warning'
+            );
+          } else if (needsCloudRepush) {
+            const repushRes = await saveStoreToCloud(
+              JSON.stringify(nextState),
+              'دمج ومزامنة تعديلات متزامنة عبر 3-Way Merge',
+              {
+                customersCount: nextState.tables.customers?.length || 0,
+                ordersCount: nextState.tables.orders?.length || 0,
+                expensesCount: nextState.tables.expenses?.length || 0,
+                journalEntriesCount: nextState.tables.journalEntries?.length || 0
+              },
+              safeDevId,
+              {
+                expectedBaseRevision: cloudRes.revision,
+                tombstonesCount: nextState.syncTombstones?.length || 0,
+                pendingConflictsCount: (nextState.syncConflicts || []).filter((c) => c.status === 'pending').length
+              }
+            );
+            if (repushRes.ok && repushRes.revision) {
+              baseSnapshotRef.current = { ...nextState, cloudRevision: repushRes.revision, checksum: repushRes.checksum };
+              lastAppliedCloudRevRef.current = repushRes.revision;
+              setPendingSyncCount(0);
+              try {
+                localStorage.setItem('topstore_pending_sync_v1', '0');
+                if (rescuedAnyDelta) localStorage.removeItem(RESCUE_V4_KEY);
+              } catch {}
+              setSyncStatus('synced');
+              setLastSyncTime(new Date().toLocaleTimeString('ar-YE'));
+              if (rescuedAnyDelta) {
+                showNotification('تم استرجاع ومزامنة السجلات المحلية الأحدث ودمجها مع السحابة بأمان.', 'success');
+              }
+            } else if (repushRes.status === 'offline') {
+              setSyncStatus('offline');
+            } else {
+              setSyncStatus('error');
+              setSyncError(repushRes.errorMessage || 'تعذر حفظ التعديلات المدمجة');
+            }
+          } else {
+            setPendingSyncCount(0);
+            try {
+              localStorage.setItem('topstore_pending_sync_v1', '0');
+            } catch {}
+            const pendingCnt = (nextState.syncConflicts || []).filter((c) => c.status === 'pending').length;
+            setSyncStatus(pendingCnt > 0 ? 'conflict' : 'synced');
+            setLastSyncTime(new Date().toLocaleTimeString('ar-YE'));
+          }
+
+          setHasInitializedFromCloud(true);
+          setRealtimeStatus('connected');
+          setLastRealtimeEvent({
+            table: 'Cloud Firestore',
+            eventType: 'SYNC_VERIFIED',
+            time: new Date().toLocaleTimeString('ar-YE')
+          });
+        } catch (err: any) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const isOffline =
+            msg.includes('offline') ||
+            msg.includes('network') ||
+            (typeof navigator !== 'undefined' && navigator.onLine === false);
+          setSyncError(msg);
+          setSyncStatus(isOffline ? 'offline' : 'error');
+          setRealtimeStatus(isOffline ? 'offline' : 'disconnected');
+        } finally {
+          setIsSyncing(false);
+          setTimeout(() => {
+            suppressCloudPushRef.current = false;
+          }, 450);
+          inFlightCloudSyncRef.current = null;
+          if (pendingManifestRevRef.current > lastAppliedCloudRevRef.current) {
+            pendingManifestRevRef.current = 0;
+            setTimeout(() => {
+              void applyAndReconcileCloud();
+            }, 50);
+          }
+        }
+      };
+
+      const p = run();
+      inFlightCloudSyncRef.current = p;
+      return await p;
     },
     [
       firebaseUser,
@@ -1196,6 +1313,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         manifest.revision > lastAppliedCloudRevRef.current &&
         (!manifest.originDeviceId || manifest.originDeviceId !== safeDevId)
       ) {
+        if (inFlightCloudSyncRef.current) {
+          pendingManifestRevRef.current = Math.max(pendingManifestRevRef.current, manifest.revision);
+          return;
+        }
         void applyAndReconcileCloud();
       }
     });
@@ -1256,6 +1377,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     };
     const handleVisibility = () => {
       if (document.visibilityState === 'visible' && firebaseUser && sessionAuthorized) {
+        const now = Date.now();
+        if (now - lastVisibilitySyncRef.current < 15_000) return;
+        lastVisibilitySyncRef.current = now;
         void applyAndReconcileCloud();
       }
     };

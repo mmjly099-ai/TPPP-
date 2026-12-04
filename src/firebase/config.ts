@@ -5,11 +5,11 @@ import firebaseConfig from '../../firebase-applet-config.json';
 
 export const app = initializeApp(firebaseConfig);
 
-// Force HTTP long-polling to avoid WebChannel streaming stalls behind proxies, VPNs, or iframes
+// Use fast WebChannel with automatic long-polling fallback behind restrictive proxies or firewalls
 export const db = initializeFirestore(
   app,
   {
-    ...(typeof window !== 'undefined' ? { experimentalForceLongPolling: true } : {}),
+    ...(typeof window !== 'undefined' ? { experimentalAutoDetectLongPolling: true } : {}),
     ignoreUndefinedProperties: true,
   },
   firebaseConfig.firestoreDatabaseId
