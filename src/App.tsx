@@ -22,9 +22,10 @@ import { DataImportView } from './components/import/DataImportView';
 import { InvoicesView } from './components/InvoicesView';
 import { WorkersView } from './components/WorkersView';
 import { FirebaseMonitorView } from './components/FirebaseMonitorView';
+import { AuditLogView } from './components/AuditLogView';
 import { SystemLockScreen } from './components/auth/SystemLockScreen';
 import { OfflineIndicator } from './components/common/OfflineIndicator';
-import { getAuthHeaders } from './utils/authSession';
+import { getActiveActorInfo, getAuthHeaders } from './utils/authSession';
 
 // Modals
 import { NewOrderModal } from './components/modals/NewOrderModal';
@@ -57,7 +58,8 @@ const MainApp: React.FC = () => {
     hasInitializedFromCloud,
     syncStatus,
     syncError,
-    forceSyncNow
+    forceSyncNow,
+    addAuditLog
   } = useStore();
   const { logout: logoutFirebase, sessionAuthorized } = useFirebase();
   const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
@@ -67,6 +69,14 @@ const MainApp: React.FC = () => {
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
 
   const handleLogout = () => {
+    if (isAuthenticated) {
+      const actor = getActiveActorInfo();
+      addAuditLog(
+        'LOGOUT',
+        'session',
+        `تسجيل خروج / قفل النظام بصلاحية (${actor.actorRoleLabel}) من جهاز ${actor.deviceName}`
+      );
+    }
     try {
       sessionStorage.removeItem('topstore_session_auth');
       localStorage.removeItem('topstore_auth_session');
@@ -180,7 +190,15 @@ const MainApp: React.FC = () => {
   if (!isAuthenticated) {
     return (
       <SystemLockScreen
-        onUnlock={() => setIsAuthenticated(true)}
+        onUnlock={() => {
+          const actor = getActiveActorInfo();
+          setIsAuthenticated(true);
+          addAuditLog(
+            'LOGIN',
+            'session',
+            `تسجيل دخول إلى النظام بصلاحية (${actor.actorRoleLabel}) من جهاز ${actor.deviceName}`
+          );
+        }}
         syncTime={lastSyncTime}
       />
     );
@@ -394,6 +412,8 @@ const MainApp: React.FC = () => {
           )}
 
           {activeTab === 'data-import' && <DataImportView />}
+
+          {activeTab === 'audit-log' && <AuditLogView />}
 
           {activeTab === 'firebase-monitor' && <FirebaseMonitorView />}
 

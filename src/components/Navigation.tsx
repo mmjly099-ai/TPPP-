@@ -22,7 +22,8 @@ import {
   CalendarDays,
   Bike,
   Activity,
-  Banknote
+  Banknote,
+  History
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 
@@ -44,6 +45,7 @@ export type NavTab =
   | 'receivables'
   | 'assistant'
   | 'data-import'
+  | 'audit-log'
   | 'firebase-monitor'
   | 'settings';
 
@@ -60,7 +62,7 @@ export const Navigation: React.FC<NavigationProps> = ({
   onSelectTab,
   setActiveTab
 }) => {
-  const { customers, orders, payments, accounts, expenses, shipments, otherReceivables, purchaseBatches, marketingCampaigns, installmentPlans, couriers, deliveryTrips, deliveryOrders, journalEntries, workers } = useStore();
+  const { customers, orders, payments, accounts, expenses, shipments, otherReceivables, purchaseBatches, marketingCampaigns, installmentPlans, couriers, deliveryTrips, deliveryOrders, journalEntries, workers, auditLogs } = useStore();
   const [isFullMenuOpen, setIsFullMenuOpen] = useState(false);
 
   const selectedTab: NavTab = activeTab || currentTab || 'dashboard';
@@ -232,6 +234,14 @@ export const Navigation: React.FC<NavigationProps> = ({
       color: 'indigo'
     },
     {
+      id: 'audit-log',
+      label: 'سجل النشاط والتدقيق',
+      description: 'توثيق كافة العمليات المالية والإدارية ومعرفة من سجل كل عملية ووقتها وجهازها',
+      icon: History,
+      badge: auditLogs.length > 0 ? auditLogs.length : undefined,
+      color: 'slate'
+    },
+    {
       id: 'firebase-monitor',
       label: 'مراقبة ومزامنة Firebase',
       description: 'حالة اتصال قاعدة بيانات Firebase Firestore وتتبع المزامنة التلقائية بين اللابتوب والهاتف بكلمة مرور النظام',
@@ -398,7 +408,7 @@ export const Navigation: React.FC<NavigationProps> = ({
 
             {/* Footer */}
             <div className="flex items-center justify-between pt-3 border-t border-slate-100 text-xs">
-              <span className="text-slate-400">13 قسماً محاسبياً وتشغيلياً متكاملاً بالريال اليمني</span>
+              <span className="text-slate-400">{tabs.length} قسماً محاسبياً وتشغيلياً متكاملاً بالريال اليمني</span>
               <button
                 onClick={() => setIsFullMenuOpen(false)}
                 className="px-4 py-2 rounded-xl text-slate-600 hover:bg-slate-100 font-bold cursor-pointer"

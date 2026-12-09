@@ -43,7 +43,7 @@ import {
 } from '../types';
 import { exportToZip } from '../utils/dataExporter';
 import { getOrCreateCurrentDevice } from '../utils/deviceTracker';
-import { getAuthSession, getAuthHeaders } from '../utils/authSession';
+import { getAuthSession, getAuthHeaders, getActiveActorInfo } from '../utils/authSession';
 import {
   stampLocalMutations,
   mergeStoreStatesThreeWay,
@@ -502,7 +502,13 @@ interface StoreContextType {
   cancelPurchaseBatch: (id: number) => void;
   deletePurchaseBatch: (id: number) => void;
 
-  addAuditLog: (action: string, entityType: string, description: string, entityId?: number) => void;
+  addAuditLog: (
+    action: string,
+    entityType: string,
+    description: string,
+    entityId?: number | string | null,
+    extra?: Partial<AuditLog>
+  ) => void;
 
   updateSetting: (key: string, value: string) => void;
   
@@ -651,6 +657,56 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     setTimeout(() => {
       setNotification(prev => (prev?.message === message ? null : prev));
     }, 4500);
+  };
+
+  const auditSeqRef = React.useRef(0);
+  const createAuditEntry = (params: {
+    action: string;
+    entityType: string;
+    description: string;
+    entityId?: number | string | null;
+    entityLabel?: string;
+    notes?: string;
+    oldValue?: string | null;
+    previousValue?: string | null;
+    newValue?: string | null;
+    beforeData?: any;
+    afterData?: any;
+    metadata?: Record<string, any>;
+    createdAt?: string;
+    performedByOverride?: string;
+  }): AuditLog => {
+    const actor = getActiveActorInfo();
+    auditSeqRef.current = (auditSeqRef.current + 1) % 1000;
+    const nowIso = params.createdAt || new Date().toISOString();
+    const numericId = Date.now() * 1000 + auditSeqRef.current;
+    const resolvedActor = params.performedByOverride
+      ? params.performedByOverride
+      : actor.actorRoleLabel;
+    return {
+      id: numericId,
+      performedBy: resolvedActor,
+      actorRole: actor.actorRole,
+      actorRoleLabel: actor.actorRoleLabel,
+      deviceId: actor.deviceId,
+      deviceName: actor.deviceName,
+      deviceType: actor.deviceType,
+      action: params.action,
+      entityType: params.entityType,
+      entityId: params.entityId ?? null,
+      entityLabel: params.entityLabel,
+      description: params.description,
+      details: params.description,
+      notes: params.notes,
+      oldValue: params.oldValue ?? null,
+      previousValue: params.previousValue ?? null,
+      newValue: params.newValue ?? null,
+      beforeData: params.beforeData,
+      afterData: params.afterData,
+      metadata: params.metadata,
+      timestamp: nowIso,
+      createdAt: nowIso
+    };
   };
 
   // Cloud Synchronization state
@@ -1268,10 +1324,30 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const resolveSyncConflict = React.useCallback(
     (conflictId: string, choice: 'local' | 'remote' | 'merged', customRecord?: any) => {
-      const resolvedState = sanitizeAndReconcileJournalEntries(
+      const targetConflict = (dataRef.current.syncConflicts || []).find((c) => c.id === conflictId);
+      const resolvedBase = sanitizeAndReconcileJournalEntries(
         resolveConflictInState(dataRef.current, conflictId, choice, customRecord)
       );
-      const targetConflict = (dataRef.current.syncConflicts || []).find((c) => c.id === conflictId);
+      const choiceLabel = choice === 'local' ? 'نسخة هذا الجهاز' : choice === 'remote' ? 'النسخة السحابية' : 'دمج مخصص';
+      const conflictAudit = targetConflict
+        ? createAuditEntry({
+            action: 'RESOLVE_CONFLICT',
+            entityType: 'sync_conflict',
+            entityId: targetConflict.recordId,
+            entityLabel: targetConflict.recordLabel,
+            description: `معالجة تعارض مزامنة (${targetConflict.tableLabel} - ${targetConflict.recordLabel}) باعتماد: ${choiceLabel}`
+          })
+        : null;
+      const resolvedState = conflictAudit
+        ? {
+            ...resolvedBase,
+            tables: {
+              ...resolvedBase.tables,
+              auditLogs: [conflictAudit, ...(resolvedBase.tables.auditLogs || [])]
+            }
+          }
+        : resolvedBase;
+
       if (targetConflict) {
         void recordSyncConflictInCloud({
           id: targetConflict.id,
@@ -1751,12 +1827,21 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       id: newId,
       createdAt: new Date().toISOString()
     };
+    const auditEntry = createAuditEntry({
+      action: 'CREATE',
+      entityType: 'customer',
+      entityId: newId,
+      entityLabel: `${newCust.code} - ${newCust.name}`,
+      description: `إضافة عميل جديد: ${newCust.name} (${newCust.code}) - هاتف: ${newCust.phone || 'غير محدد'} - المحافظة: ${newCust.governorate || 'غير محدد'}`,
+      newValue: Number(newCust.openingBalance || 0) > 0 ? `رصيد افتتاحي: ${Number(newCust.openingBalance).toLocaleString()} ر.ي` : null
+    });
 
     setData(prev => ({
       ...prev,
       tables: {
         ...prev.tables,
-        customers: [newCust, ...prev.tables.customers]
+        customers: [newCust, ...prev.tables.customers],
+        auditLogs: [auditEntry, ...(prev.tables.auditLogs || [])]
       }
     }));
 
@@ -1764,23 +1849,48 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const updateCustomer = (updated: Customer) => {
-    setData(prev => ({
-      ...prev,
-      tables: {
-        ...prev.tables,
-        customers: prev.tables.customers.map(c => c.id === updated.id ? updated : c)
-      }
-    }));
+    setData(prev => {
+      const existingCust = prev.tables.customers.find(c => c.id === updated.id);
+      const auditEntry = createAuditEntry({
+        action: 'UPDATE',
+        entityType: 'customer',
+        entityId: updated.id,
+        entityLabel: `${updated.code} - ${updated.name}`,
+        description: `تعديل بيانات العميل: ${updated.name} (${updated.code})`,
+        oldValue: existingCust ? `${existingCust.name} | ${existingCust.phone}` : null,
+        newValue: `${updated.name} | ${updated.phone}`
+      });
+      return {
+        ...prev,
+        tables: {
+          ...prev.tables,
+          customers: prev.tables.customers.map(c => c.id === updated.id ? updated : c),
+          auditLogs: [auditEntry, ...(prev.tables.auditLogs || [])]
+        }
+      };
+    });
   };
 
   const deleteCustomer = (id: number) => {
-    setData(prev => ({
-      ...prev,
-      tables: {
-        ...prev.tables,
-        customers: prev.tables.customers.filter(c => c.id !== id)
-      }
-    }));
+    setData(prev => {
+      const target = prev.tables.customers.find(c => c.id === id);
+      const auditEntry = createAuditEntry({
+        action: 'DELETE',
+        entityType: 'customer',
+        entityId: id,
+        entityLabel: target ? `${target.code} - ${target.name}` : String(id),
+        description: `حذف العميل: ${target?.name || `#${id}`}${target?.code ? ` (${target.code})` : ''}`,
+        oldValue: target?.name || null
+      });
+      return {
+        ...prev,
+        tables: {
+          ...prev.tables,
+          customers: prev.tables.customers.filter(c => c.id !== id),
+          auditLogs: [auditEntry, ...(prev.tables.auditLogs || [])]
+        }
+      };
+    });
   };
 
   const addOrder = (
@@ -1988,18 +2098,16 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         });
       }
 
-      const newAuditLog: AuditLog = {
-        id: Date.now() + 50,
+      const newAuditLog: AuditLog = createAuditEntry({
         action: 'إصدار فاتورة طلب',
-        performedBy: 'الإدارة المالية - مالك العديني',
-        entityType: 'invoice',
+        entityType: 'order',
         entityId: orderId,
+        entityLabel: `#${orderData.orderNumber}`,
         description: `إصدار فاتورة الطلب رقم ${orderData.orderNumber} بمبلغ ${totalAmount.toLocaleString()} ريال للعميل ${customer?.name || orderData.customerName}`,
         notes: `منصة الشراء: ${orderData.site || 'متنوع'} | الشحنة: ${orderData.shipmentNumber || 'قيد المعالجة'}`,
         oldValue: null,
-        newValue: `${totalAmount.toLocaleString()} ريال`,
-        createdAt: new Date().toISOString()
-      };
+        newValue: `${totalAmount.toLocaleString()} ريال`
+      });
 
       return {
         ...prev,
@@ -2211,17 +2319,15 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         ? `تعديل الطلب #${finalOrder.orderNumber}: تم نقل الطلب وجميع دفعاته وسندات قبضه من [${oldCustomerName}] إلى [${targetCustomer.name}] وتحديث القيود والحركات المحاسبية المتزامنة`
         : `تعديل الطلب #${finalOrder.orderNumber}: تحديث المبلغ إلى ${finalOrder.totalAmount} ريال وتحديث قيد اليومية المرتبط`;
 
-      const auditLog: AuditLog = {
-        id: Date.now(),
-        createdAt: new Date().toISOString(),
+      const auditLog: AuditLog = createAuditEntry({
         action: customerChanged ? 'نقل الطلب وسنداته لعميل جديد' : 'تعديل طلب وتحديث قيده المحاسبي',
-        performedBy: 'الإدارة المالية',
         entityType: 'order',
         entityId: finalOrder.id,
+        entityLabel: `#${finalOrder.orderNumber}`,
         description: changeDesc,
         oldValue: customerChanged ? oldCustomerName : `${oldOrder.totalAmount} ريال`,
         newValue: customerChanged ? targetCustomer.name : `${finalOrder.totalAmount} ريال`
-      };
+      });
 
       return {
         ...prev,
@@ -2307,18 +2413,16 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       });
       const allJournals = [reversalJe, ...updatedJournals];
 
-      const auditLog: AuditLog = {
-        id: Date.now(),
-        createdAt: new Date().toISOString(),
+      const auditLog: AuditLog = createAuditEntry({
         action: 'إلغاء طلب وإصدار قيد عكسي',
-        performedBy: 'الإدارة المالية',
         entityType: 'order',
         entityId: orderId,
+        entityLabel: `#${order.orderNumber}`,
         description: `تم إلغاء الطلب #${order.orderNumber} بمبلغ ${order.totalAmount} ريال وإصدار قيد عكسي #${revEntryNumber} حفظاً للأثر المحاسبي`,
         notes: `إلغاء الطلب #${order.orderNumber}`,
         oldValue: 'قيد التنفيذ',
         newValue: 'ملغى'
-      };
+      });
 
       return {
         ...prev,
@@ -2335,13 +2439,33 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const updateOrderStatus = (orderId: number, status: Order['status']) => {
-    setData(prev => ({
-      ...prev,
-      tables: {
-        ...prev.tables,
-        orders: prev.tables.orders.map(o => o.id === orderId ? { ...o, status } : o)
-      }
-    }));
+    setData(prev => {
+      const targetOrder = prev.tables.orders.find(o => o.id === orderId);
+      const statusLabels: Record<string, string> = {
+        pending: 'قيد الانتظار',
+        purchased: 'تم الشراء',
+        shipped: 'تم الشحن',
+        delivered: 'تم التسليم',
+        cancelled: 'ملغى'
+      };
+      const auditEntry = createAuditEntry({
+        action: 'UPDATE',
+        entityType: 'order',
+        entityId: orderId,
+        entityLabel: targetOrder ? `#${targetOrder.orderNumber}` : String(orderId),
+        description: `تحديث حالة الطلب #${targetOrder?.orderNumber || orderId} من (${statusLabels[targetOrder?.status || ''] || targetOrder?.status || 'غير محدد'}) إلى (${statusLabels[status] || status})`,
+        oldValue: targetOrder ? statusLabels[targetOrder.status] || targetOrder.status : null,
+        newValue: statusLabels[status] || status
+      });
+      return {
+        ...prev,
+        tables: {
+          ...prev.tables,
+          orders: prev.tables.orders.map(o => o.id === orderId ? { ...o, status } : o),
+          auditLogs: [auditEntry, ...(prev.tables.auditLogs || [])]
+        }
+      };
+    });
   };
 
   const consolidateOrders = (masterOrderId: number, orderIdsToMerge: number[]) => {
@@ -2393,12 +2517,21 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         .filter(o => !mergeSet.has(o.id))
         .map(o => o.id === masterOrderId ? updatedMaster : o);
 
+      const auditEntry = createAuditEntry({
+        action: 'UPDATE',
+        entityType: 'order',
+        entityId: masterOrderId,
+        entityLabel: `#${masterOrder.orderNumber}`,
+        description: `دمج ${ordersBeingMerged.length} طلبات في الطلب الرئيسي #${masterOrder.orderNumber} (الإجمالي المعتمد: ${combinedTotal.toLocaleString()} ر.ي)`
+      });
+
       return {
         ...prev,
         tables: {
           ...prev.tables,
           orders: remainingOrders,
-          payments: updatedPayments
+          payments: updatedPayments,
+          auditLogs: [auditEntry, ...(prev.tables.auditLogs || [])]
         }
       };
     });
@@ -2452,13 +2585,22 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       ]
     };
 
+    const auditEntry = createAuditEntry({
+      action: 'CREATE',
+      entityType: 'payment',
+      entityId: orderId,
+      entityLabel: `طلب #${order.orderNumber}`,
+      description: `تحصيل رسوم توصيل الطلب #${order.orderNumber} بمبلغ ${fee.toLocaleString()} ر.ي إلى ${acc?.name || 'المحفظة'}`
+    });
+
     setData(prev => ({
       ...prev,
       tables: {
         ...prev.tables,
         orders: prev.tables.orders.map(o => o.id === orderId ? { ...o, deliveryFeeCollectionStatus: 'collected' } : o),
         financialTransactions: [trx, ...prev.tables.financialTransactions],
-        journalEntries: [je, ...prev.tables.journalEntries]
+        journalEntries: [je, ...prev.tables.journalEntries],
+        auditLogs: [auditEntry, ...(prev.tables.auditLogs || [])]
       }
     }));
   };
@@ -2625,17 +2767,16 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       ]
     };
 
-    const auditLog: AuditLog = {
-      id: paymentId + 5,
+    const auditLog: AuditLog = createAuditEntry({
       createdAt: payDate,
       action: isCashToCourier
         ? 'سداد دفعة نهائية نقدي للمندوب'
         : isWalletWithCourier
         ? 'سداد دفعة نهائية للمحفظة وإثبات استحقاق مندوب'
         : 'إصدار سند قبض',
-      performedBy: 'أحمد الإدريسي (أمين الصندوق)',
       entityType: 'payment',
       entityId: paymentId,
+      entityLabel: receiptNumber,
       description: isCashToCourier
         ? `سداد دفعة نهائية للطلب #${targetOrder?.orderNumber || ''} بمبلغ ${p.amount.toLocaleString()} ريال نقداً للمندوب ${selectedCourier?.name} (سجل برصيد المندوب: ${custodyAmountToRecord.toLocaleString()} ريال)`
         : isWalletWithCourier
@@ -2644,7 +2785,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       notes: p.notes || defaultStatement,
       oldValue: null,
       newValue: `${p.amount} ريال (${computedType})`
-    };
+    });
 
     setData(prev => {
       // 1. Update orders paidAmount, remainingAmount, and status if delivered by courier
@@ -2952,18 +3093,16 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       });
       const allJournals = [reversalJe, ...updatedJournals];
 
-      const auditLog: AuditLog = {
-        id: Date.now() + 1,
-        createdAt: new Date().toISOString(),
+      const auditLog: AuditLog = createAuditEntry({
         action: 'إلغاء سند قبض معتمد',
-        performedBy: 'المدير العام',
         entityType: 'payment',
         entityId: paymentId,
+        entityLabel: paymentToCancel.receiptNumber || paymentToCancel.paymentNumber,
         description: `إلغاء سند القبض ${paymentToCancel.receiptNumber || paymentToCancel.paymentNumber}. السبب: ${reason || 'طلب الإدارة'}`,
         notes: `إلغاء السند ${paymentToCancel.receiptNumber || paymentToCancel.paymentNumber}. السبب: ${reason || 'طلب الإدارة'}`,
         oldValue: 'معتمد',
         newValue: 'ملغى'
-      };
+      });
 
       return {
         ...prev,
@@ -3158,18 +3297,16 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         return je;
       });
 
-      const auditLog: AuditLog = {
-        id: Date.now(),
-        createdAt: new Date().toISOString(),
+      const auditLog: AuditLog = createAuditEntry({
         action: 'تعديل سند قبض معتمد',
-        performedBy: 'المدير العام',
         entityType: 'payment',
         entityId: paymentId,
+        entityLabel: newReceiptNumber || existing.receiptNumber || existing.paymentNumber,
         description: `تعديل بيانات سند القبض ${newReceiptNumber || existing.receiptNumber || existing.paymentNumber} بمبلغ ${newAmount.toLocaleString()} ريال وتحديث قيده المحاسبي وأرصدة العميل`,
         notes: data.notes || `تعديل بيانات سند القبض ${newReceiptNumber || existing.receiptNumber}`,
         oldValue: `${oldAmount.toLocaleString()} ريال (${existing.paymentMethod})`,
         newValue: `${newAmount.toLocaleString()} ريال (${data.paymentMethod || existing.paymentMethod})`
-      };
+      });
 
       return {
         ...prev,
@@ -3210,6 +3347,14 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             return o;
           });
         }
+        const auditEntry = createAuditEntry({
+          action: 'DELETE',
+          entityType: 'payment',
+          entityId: paymentId,
+          entityLabel: payment.receiptNumber || payment.paymentNumber,
+          description: `حذف سند القبض المكرر #${payment.receiptNumber || payment.paymentNumber} بمبلغ ${Number(payment.amount || 0).toLocaleString()} ر.ي نهائياً`,
+          oldValue: `${Number(payment.amount || 0).toLocaleString()} ر.ي`
+        });
         return {
           ...prev,
           tables: {
@@ -3221,7 +3366,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             ),
             journalEntries: (prev.tables.journalEntries || []).filter(
               j => !(j.sourceType === 'payment' && (Number(j.sourceId) === paymentId || String(j.sourceId) === String(paymentId)))
-            )
+            ),
+            auditLogs: [auditEntry, ...(prev.tables.auditLogs || [])]
           }
         };
       });
@@ -3289,18 +3435,15 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         j => !(j.sourceType === 'payment' && duplicateIds.has(Number(j.sourceId)))
       );
 
-      const auditLog: AuditLog = {
-        id: Date.now(),
-        createdAt: new Date().toISOString(),
+      const auditLog: AuditLog = createAuditEntry({
         action: 'تنظيف الدفعات المكررة',
-        performedBy: 'المدير العام',
         entityType: 'payment',
         entityId: Date.now(),
         description: `تم تنظيف وحذف ${duplicateIds.size} دفعة مكررة وإعادة ضبط أرصدة الطلبات بدقة`,
         notes: `حذف المعرفات: ${Array.from(duplicateIds).join(', ')}`,
         oldValue: `${existingPayments.length} دفعة`,
         newValue: `${updatedPayments.length} دفعة`
-      };
+      });
 
       return {
         ...prev,
@@ -3463,15 +3606,13 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
       resultMessage = `تم تصحيح الطلب رقم 9 للعميل (${custName}): تثبيت المبلغ الأصلي 46,800 ر.ي، واعتماد الدفعات المسددة 36,900 ر.ي (21,000 + 1,000 + 14,900)، والمتبقي 9,900 ر.ي بنجاح.`;
 
-      const auditLog: AuditLog = {
-        id: Date.now(),
-        createdAt: new Date().toISOString(),
+      const auditLog: AuditLog = createAuditEntry({
         action: 'تصحيح طلب مكرر واعتماد الدفعات والمبلغ الأصلي',
-        performedBy: 'المدير العام',
         entityType: 'order',
         entityId: fixedMasterOrder.id,
+        entityLabel: '#9',
         description: resultMessage
-      };
+      });
 
       return {
         ...prev,
@@ -3595,14 +3736,14 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         });
       }
 
-      const newAuditLog: AuditLog = {
-        id: Date.now() + 5,
+      const newAuditLog: AuditLog = createAuditEntry({
         action: 'إضافة مصروف',
         entityType: 'expense',
         entityId: expId,
-        description: `تسجيل مصروف ${exp.category} بقيمة ${exp.amount} ريال`,
-        createdAt: new Date().toISOString()
-      };
+        entityLabel: expNumber,
+        description: `تسجيل مصروف ${exp.category} بقيمة ${exp.amount} ريال (${exp.description})`,
+        newValue: `${Number(exp.amount).toLocaleString()} ر.ي`
+      });
 
       return {
         ...prev,
@@ -3689,17 +3830,15 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         return je;
       });
 
-      const auditLog: AuditLog = {
-        id: Date.now(),
-        createdAt: new Date().toISOString(),
+      const auditLog: AuditLog = createAuditEntry({
         action: 'تعديل مصروف وتحديث قيده المحاسبي',
-        performedBy: 'الإدارة المالية',
         entityType: 'expense',
         entityId: id,
+        entityLabel: oldExp.expenseNumber,
         description: `تعديل المصروف ${oldExp.expenseNumber} إلى ${newAmount} ريال وتحديث قيد اليومية`,
         oldValue: `${oldExp.amount} ريال`,
         newValue: `${newAmount} ريال`
-      };
+      });
 
       return {
         ...prev,
@@ -3809,17 +3948,15 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         });
       }
 
-      const auditLog: AuditLog = {
-        id: Date.now(),
-        createdAt: new Date().toISOString(),
+      const auditLog: AuditLog = createAuditEntry({
         action: 'إلغاء مصروف وإصدار قيد عكسي',
-        performedBy: 'الإدارة المالية',
         entityType: 'expense',
         entityId: id,
+        entityLabel: exp.expenseNumber,
         description: `تم إلغاء المصروف ${exp.expenseNumber} بمبلغ ${exp.amount} ريال وإصدار قيد عكسي #${revEntryNumber} بدلاً من الحذف الفيزيائي`,
         oldValue: 'نشط',
         newValue: 'ملغى'
-      };
+      });
 
       return {
         ...prev,
@@ -3885,16 +4022,14 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
 
     setData(prev => {
-      const auditLog: AuditLog = {
-        id: Date.now() + 1,
-        createdAt: new Date().toISOString(),
+      const auditLog: AuditLog = createAuditEntry({
         action: 'ترحيل قيد يومية محاسبي (POSTED)',
-        performedBy: 'المحاسب المعتمد',
         entityType: 'journalEntry',
         entityId: jeId,
+        entityLabel: entryNumber,
         description: `إنشاء وترحيل قيد يومية #${entryNumber}: ${entryData.description}`,
         newValue: JSON.stringify({ entryNumber, linesCount: formattedLines.length })
-      };
+      });
 
       const nextEntries = [newEntry, ...prev.tables.journalEntries];
       return {
@@ -4064,17 +4199,15 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         }
       }
 
-      const auditLog: AuditLog = {
-        id: Date.now(),
-        createdAt: new Date().toISOString(),
+      const auditLog: AuditLog = createAuditEntry({
         action: 'تعديل وتصحيح قيد يومية محاسبي',
-        performedBy: 'المحاسب المعتمد',
         entityType: 'journalEntry',
         entityId: id,
+        entityLabel: entryToUpdate.entryNumber,
         description: `تعديل وتصحيح القيد المحاسبي #${entryToUpdate.entryNumber}: ${updateData.description || entryToUpdate.description}`,
         oldValue: entryToUpdate.description,
         newValue: updateData.description || entryToUpdate.description
-      };
+      });
 
       return {
         ...prev,
@@ -4216,15 +4349,14 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
       const syncedLines = updatedEntries.flatMap(e => e.lines || []);
 
-      const auditLog: AuditLog = {
-        id: Date.now(),
+      const auditLog: AuditLog = createAuditEntry({
         createdAt: now,
         action: 'حذف قيد محاسبي (نقل لسلة المحذوفات)',
-        performedBy: 'المحاسب المعتمد',
         entityType: 'journalEntry',
         entityId: id,
+        entityLabel: entry.entryNumber,
         description: `نقل القيد المحاسبي #${entry.entryNumber} إلى سلة المحذوفات (${deleteReason}) مع إيقاف أثره المالي`
-      };
+      });
 
       return {
         ...prev,
@@ -4335,15 +4467,14 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
       const syncedLines = updatedEntries.flatMap(e => e.lines || []);
 
-      const auditLog: AuditLog = {
-        id: Date.now(),
+      const auditLog: AuditLog = createAuditEntry({
         createdAt: now,
         action: 'استرجاع قيد محاسبي',
-        performedBy: 'المحاسب المعتمد',
         entityType: 'journalEntry',
         entityId: id,
+        entityLabel: target.entryNumber,
         description: `استرجاع وتفعيل القيد المحاسبي #${target.entryNumber} وإعادته إلى دفتر اليومية العام`
-      };
+      });
 
       return {
         ...prev,
@@ -4394,15 +4525,13 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
       const syncedLines = remainingEntries.flatMap(e => e.lines || []);
 
-      const auditLog: AuditLog = {
-        id: Date.now(),
-        createdAt: new Date().toISOString(),
+      const auditLog: AuditLog = createAuditEntry({
         action: 'حذف نهائي لقيد من سلة المحذوفات',
-        performedBy: 'مدير النظام',
         entityType: 'journalEntry',
         entityId: id,
+        entityLabel: entry.entryNumber,
         description: `حذف نهائي كامل للقيد #${entry.entryNumber} وجميع أطرافه المحاسبية`
-      };
+      });
 
       return {
         ...prev,
@@ -4449,15 +4578,12 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         });
 
       const syncedLines = remainingEntries.flatMap(e => e.lines || []);
-      const auditLog: AuditLog = {
-        id: Date.now(),
-        createdAt: new Date().toISOString(),
+      const auditLog: AuditLog = createAuditEntry({
         action: 'إفراغ سلة المحذوفات نهائياً',
-        performedBy: 'مدير النظام',
         entityType: 'journalEntry',
         entityId: 0,
         description: `إفراغ سلة المحذوفات بالكامل وحذف عدد ${count} قيد محاسبي نهائياً`
-      };
+      });
 
       return {
         ...prev,
@@ -4514,15 +4640,13 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
       const syncedLines = updatedEntries.flatMap(e => e.lines || []);
 
-      const auditLog: AuditLog = {
-        id: Date.now(),
+      const auditLog: AuditLog = createAuditEntry({
         createdAt: now,
         action: 'استرجاع شامل للقيود المحذوفة والمعكوسة',
-        performedBy: 'المحاسب المعتمد',
         entityType: 'journalEntry',
         entityId: 0,
         description: `استرجاع شامل لعدد ${restorableCount} قيد محاسبي وإعادتها إلى الحالة النشطة`
-      };
+      });
 
       return {
         ...prev,
@@ -4543,15 +4667,12 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const beforeCount = data.tables.journalEntries.length;
     setData(prev => {
       const repaired = sanitizeAndReconcileJournalEntries(prev, { forceRestoreMissing: true });
-      const auditLog: AuditLog = {
-        id: Date.now(),
-        createdAt: new Date().toISOString(),
+      const auditLog: AuditLog = createAuditEntry({
         action: 'فحص وتصحيح آلي شامل للقيود المحاسبية',
-        performedBy: 'محرك التدقيق المحاسبي',
         entityType: 'journalEntry',
         entityId: 0,
         description: `تم فحص وتصحيح جميع القيود المحاسبية وإزالة التكرارات ومطابقة أرصدة العملاء والعمليات بنسبة 100%`
-      };
+      });
       return {
         ...repaired,
         tables: {
@@ -4839,15 +4960,14 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         refundSummaryMessages.length > 0 ? `(${refundSummaryMessages.join(' • ')})` : ''
       ].filter(Boolean).join(' - ');
 
-      const auditLog: AuditLog = {
-        id: Date.now() + 1,
+      const auditLog: AuditLog = createAuditEntry({
         createdAt: now,
         action: 'إصدار قيد عكسي وعكس العملية والمحفظة',
-        performedBy: 'المحاسب المعتمد',
         entityType: 'journalEntry',
         entityId: revId,
+        entityLabel: revEntryNumber,
         description: auditLogDesc
-      };
+      });
 
       const allJournals = [reversalEntry, ...updatedEntries];
       return {
@@ -4917,12 +5037,21 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         updatedAccounts = [...prev.tables.accounts, autoAccount];
       }
 
+      const auditEntry = createAuditEntry({
+        action: 'CREATE',
+        entityType: 'chartAccount',
+        entityId: id,
+        entityLabel: `${newAcc.code} - ${newAcc.name}`,
+        description: `إضافة حساب في شجرة الحسابات: ${newAcc.name} (${newAcc.code})`
+      });
+
       return {
         ...prev,
         tables: {
           ...prev.tables,
           chartAccounts: [...(prev.tables.chartAccounts || DEFAULT_CHART_OF_ACCOUNTS), newAcc],
-          accounts: updatedAccounts
+          accounts: updatedAccounts,
+          auditLogs: [auditEntry, ...(prev.tables.auditLogs || [])]
         }
       };
     });
@@ -4931,13 +5060,23 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const updateChartAccount = (acc: ChartAccount) => {
-    setData(prev => ({
-      ...prev,
-      tables: {
-        ...prev.tables,
-        chartAccounts: (prev.tables.chartAccounts || DEFAULT_CHART_OF_ACCOUNTS).map(a => a.id === acc.id ? acc : a)
-      }
-    }));
+    setData(prev => {
+      const auditEntry = createAuditEntry({
+        action: 'UPDATE',
+        entityType: 'chartAccount',
+        entityId: acc.id,
+        entityLabel: `${acc.code} - ${acc.name}`,
+        description: `تعديل حساب في شجرة الحسابات: ${acc.name} (${acc.code})`
+      });
+      return {
+        ...prev,
+        tables: {
+          ...prev.tables,
+          chartAccounts: (prev.tables.chartAccounts || DEFAULT_CHART_OF_ACCOUNTS).map(a => a.id === acc.id ? acc : a),
+          auditLogs: [auditEntry, ...(prev.tables.auditLogs || [])]
+        }
+      };
+    });
     showNotification(`تم تحديث بيانات الحساب ${acc.name} في شجرة الحسابات`, 'success');
   };
 
@@ -4947,13 +5086,23 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       showNotification('لا يمكن حذف الحسابات النظامية الأساسية', 'warning');
       return false;
     }
-    setData(prev => ({
-      ...prev,
-      tables: {
-        ...prev.tables,
-        chartAccounts: (prev.tables.chartAccounts || DEFAULT_CHART_OF_ACCOUNTS).filter(a => a.id !== id)
-      }
-    }));
+    setData(prev => {
+      const auditEntry = createAuditEntry({
+        action: 'DELETE',
+        entityType: 'chartAccount',
+        entityId: id,
+        entityLabel: acc ? `${acc.code} - ${acc.name}` : String(id),
+        description: `حذف حساب من شجرة الحسابات: ${acc?.name || `#${id}`}`
+      });
+      return {
+        ...prev,
+        tables: {
+          ...prev.tables,
+          chartAccounts: (prev.tables.chartAccounts || DEFAULT_CHART_OF_ACCOUNTS).filter(a => a.id !== id),
+          auditLogs: [auditEntry, ...(prev.tables.auditLogs || [])]
+        }
+      };
+    });
     showNotification(`تم حذف الحساب من شجرة الحسابات`, 'success');
     return true;
   };
@@ -4981,17 +5130,16 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           : p
       );
 
-      const auditLog: AuditLog = {
-        id: Date.now(),
-        createdAt: new Date().toISOString(),
+      const auditLog: AuditLog = createAuditEntry({
         action: 'إغلاق الفترة المالية (CLOSED)',
-        performedBy,
         entityType: 'fiscalPeriod',
         entityId: periodId,
+        entityLabel: targetPeriod.periodName,
         description: `تم إغلاق الفترة المالية: ${targetPeriod.periodName} وحظر الترحيل إليها مؤقتاً`,
         previousValue: JSON.stringify({ status: targetPeriod.status }),
-        newValue: JSON.stringify({ status: 'closed', closedAt: new Date().toISOString() })
-      };
+        newValue: JSON.stringify({ status: 'closed', closedAt: new Date().toISOString() }),
+        performedByOverride: performedBy !== 'المحاسب المعتمد' ? performedBy : undefined
+      });
 
       return {
         ...prev,
@@ -5025,17 +5173,16 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           : p
       );
 
-      const auditLog: AuditLog = {
-        id: Date.now(),
-        createdAt: new Date().toISOString(),
+      const auditLog: AuditLog = createAuditEntry({
         action: 'إعادة فتح الفترة المالية (REOPENED)',
-        performedBy,
         entityType: 'fiscalPeriod',
         entityId: periodId,
+        entityLabel: targetPeriod.periodName,
         description: `إعادة فتح الفترة المالية: ${targetPeriod.periodName}. السبب: ${reason}`,
         previousValue: JSON.stringify({ status: targetPeriod.status }),
-        newValue: JSON.stringify({ status: 'open', reason })
-      };
+        newValue: JSON.stringify({ status: 'open', reason }),
+        performedByOverride: performedBy !== 'مدير النظام' ? performedBy : undefined
+      });
 
       return {
         ...prev,
@@ -5065,17 +5212,16 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           : p
       );
 
-      const auditLog: AuditLog = {
-        id: Date.now(),
-        createdAt: new Date().toISOString(),
+      const auditLog: AuditLog = createAuditEntry({
         action: 'قفل نهائي وحماية الفترة المالية (LOCKED)',
-        performedBy,
         entityType: 'fiscalPeriod',
         entityId: periodId,
+        entityLabel: targetPeriod.periodName,
         description: `تم قفل الفترة المالية نهائياً: ${targetPeriod.periodName} وتأمينها رقابياً من أي تعديل`,
         previousValue: JSON.stringify({ status: targetPeriod.status }),
-        newValue: JSON.stringify({ status: 'locked' })
-      };
+        newValue: JSON.stringify({ status: 'locked' }),
+        performedByOverride: performedBy !== 'مدير التدقيق العام' ? performedBy : undefined
+      });
 
       return {
         ...prev,
@@ -5117,13 +5263,11 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         p.fiscalYear === yearNumber ? { ...p, status: 'locked' as const, closedAt: new Date().toISOString() } : p
       );
 
-      const auditLog: AuditLog = {
-        id: Date.now(),
-        createdAt: new Date().toISOString(),
+      const auditLog: AuditLog = createAuditEntry({
         action: 'إقفال السنة المالية وتوليد قيد الإقفال السنوي',
-        performedBy,
         entityType: 'fiscalYear',
         entityId: yearNumber,
+        entityLabel: String(yearNumber),
         description: `تم إقفال السنة المالية ${yearNumber} وترحيل صافي النتيجة (${closingResult.netIncome} ر.ي) لحساب الأرباح المبقاة عبر قيد #${closingResult.closingEntry.entryNumber}`,
         newValue: JSON.stringify({
           closingEntryNumber: closingResult.closingEntry.entryNumber,
@@ -5131,8 +5275,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           totalRevenue: closingResult.totalRevenue,
           totalExpense: closingResult.totalExpense,
           closedAccountsCount: closingResult.closedAccountsCount
-        })
-      };
+        }),
+        performedByOverride: performedBy !== 'المحاسب المالي المعتمد' ? performedBy : undefined
+      });
 
       return {
         ...prev,
@@ -5195,16 +5340,14 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
 
     setData(prev => {
-      const auditLog: AuditLog = {
-        id: Date.now(),
-        createdAt: new Date().toISOString(),
+      const auditLog: AuditLog = createAuditEntry({
         action: 'قيد تسوية وتصحيح رصيد عميل (ADJUSTING ENTRY)',
-        performedBy: 'المحاسب المعتمد',
         entityType: 'customer',
         entityId: customerId,
+        entityLabel: customer.name,
         description: `توليد قيد تسوية #${adjEntry.entryNumber} بمبلغ ${Math.abs(adjustmentAmount)} ر.ي لمطابقة رصيد العميل (${customer.name}) مع الأستاذ العام`,
         newValue: JSON.stringify({ entryNumber: adjEntry.entryNumber, amount: adjustmentAmount })
-      };
+      });
 
       return {
         ...prev,
@@ -5248,16 +5391,16 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       newEntries.push(adj);
       newLines.push(...(adj.lines || []));
 
-      newAuditLogs.push({
-        id: Date.now() + newEntries.length,
-        createdAt: new Date().toISOString(),
-        action: 'تسوية آلية شاملة لرصيد عميل',
-        performedBy: 'مركز التدقيق والتسوية',
-        entityType: 'customer',
-        entityId: cust.id,
-        description: `تسوية الفارق (${item.difference} ر.ي) للعميل ${cust.name} عبر قيد التسوية #${adj.entryNumber}`,
-        newValue: JSON.stringify({ diff: item.difference, entryNumber: adj.entryNumber })
-      });
+      newAuditLogs.push(
+        createAuditEntry({
+          action: 'تسوية آلية شاملة لرصيد عميل',
+          entityType: 'customer',
+          entityId: cust.id,
+          entityLabel: cust.name,
+          description: `تسوية الفارق (${item.difference} ر.ي) للعميل ${cust.name} عبر قيد التسوية #${adj.entryNumber}`,
+          newValue: JSON.stringify({ diff: item.difference, entryNumber: adj.entryNumber })
+        })
+      );
     }
 
     setData(prev => ({
@@ -5351,6 +5494,15 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       ]
     };
 
+    const auditLog = createAuditEntry({
+      action: 'TRANSFER',
+      entityType: 'account',
+      entityId: baseId,
+      entityLabel: `${fromAcc.name} ← ${toAcc.name}`,
+      description: `تحويل مالي بمبلغ ${numAmount.toLocaleString()} ر.ي من (${fromAcc.name}) إلى (${toAcc.name})${notes ? ` - ${notes}` : ''}`,
+      newValue: `${numAmount.toLocaleString()} ر.ي`
+    });
+
     setData(prev => {
       const nextJEs = [je, ...prev.tables.journalEntries];
       return {
@@ -5359,7 +5511,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           ...prev.tables,
           financialTransactions: [trxOut, trxIn, ...prev.tables.financialTransactions],
           journalEntries: nextJEs,
-          journalLines: nextJEs.flatMap(j => j.lines || [])
+          journalLines: nextJEs.flatMap(j => j.lines || []),
+          auditLogs: [auditLog, ...(prev.tables.auditLogs || [])]
         }
       };
     });
@@ -5453,14 +5606,14 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       ]
     };
 
-    const auditLog: AuditLog = {
-      id: Date.now() + 5,
+    const auditLog: AuditLog = createAuditEntry({
       action: isDeposit ? 'سند وارد' : 'سند صادر',
       entityType: 'financial_transaction',
       entityId: trxId,
-      description: `تسجيل ${isDeposit ? 'سند وارد (إيداع)' : 'سند صادر (سحب)'} بقيمة ${numAmount} ريال ${isDeposit ? 'في' : 'من'} حساب ${acc?.name || ''}`,
-      createdAt: new Date().toISOString()
-    };
+      entityLabel: trxNumber,
+      description: `تسجيل ${isDeposit ? 'سند وارد (إيداع)' : 'سند صادر (سحب)'} بقيمة ${numAmount.toLocaleString()} ريال ${isDeposit ? 'في' : 'من'} حساب ${acc?.name || ''} (${params.description})`,
+      newValue: `${numAmount.toLocaleString()} ر.ي`
+    });
 
     setData(prev => {
       const nextJEs = [je, ...prev.tables.journalEntries];
@@ -5522,6 +5675,15 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       });
     }
 
+    const accountAudit = createAuditEntry({
+      action: 'CREATE',
+      entityType: 'account',
+      entityId: newId,
+      entityLabel: newAcc.name,
+      description: `إضافة محفظة / صندوق جديد: ${newAcc.name} (${newAcc.type})${openBal > 0 ? ` برصيد افتتاحي ${openBal.toLocaleString()} ر.ي` : ''}`,
+      newValue: `${openBal.toLocaleString()} ر.ي`
+    });
+
     setData(prev => ({
       ...prev,
       tables: {
@@ -5530,7 +5692,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         financialTransactions: newTransactions,
         chartAccounts: autoChartAccount && !(prev.tables.chartAccounts || []).some(c => c.name.trim().toLowerCase() === newAcc.name.trim().toLowerCase())
           ? [...(prev.tables.chartAccounts || DEFAULT_CHART_OF_ACCOUNTS), autoChartAccount]
-          : (prev.tables.chartAccounts || DEFAULT_CHART_OF_ACCOUNTS)
+          : (prev.tables.chartAccounts || DEFAULT_CHART_OF_ACCOUNTS),
+        auditLogs: [accountAudit, ...(prev.tables.auditLogs || [])]
       }
     }));
 
@@ -5539,13 +5702,23 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const updateAccount = (account: Account) => {
-    setData(prev => ({
-      ...prev,
-      tables: {
-        ...prev.tables,
-        accounts: prev.tables.accounts.map(a => a.id === account.id ? account : a)
-      }
-    }));
+    setData(prev => {
+      const auditEntry = createAuditEntry({
+        action: 'UPDATE',
+        entityType: 'account',
+        entityId: account.id,
+        entityLabel: account.name,
+        description: `تعديل بيانات الحساب / المحفظة: ${account.name} (${account.type})`
+      });
+      return {
+        ...prev,
+        tables: {
+          ...prev.tables,
+          accounts: prev.tables.accounts.map(a => a.id === account.id ? account : a),
+          auditLogs: [auditEntry, ...(prev.tables.auditLogs || [])]
+        }
+      };
+    });
   };
 
   const reconcileAccountBalance = (accountId: number, targetBalance: number, notes?: string) => {
@@ -6033,13 +6206,22 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       };
     }
 
+    const auditEntry = createAuditEntry({
+      action: 'CREATE',
+      entityType: 'receivable',
+      entityId: id,
+      entityLabel: rec.name,
+      description: `تسجيل ذمة مدينة / سلفة لـ ${rec.name} بمبلغ ${(Number(rec.openingBalance) || 0).toLocaleString()} ريال${rec.reason ? ` (${rec.reason})` : ''}`
+    });
+
     setData(prev => ({
       ...prev,
       tables: {
         ...prev.tables,
         otherReceivables: [newRec, ...(prev.tables.otherReceivables || [])],
         financialTransactions: newTrx ? [newTrx, ...prev.tables.financialTransactions] : prev.tables.financialTransactions,
-        journalEntries: newJe ? [newJe, ...prev.tables.journalEntries] : prev.tables.journalEntries
+        journalEntries: newJe ? [newJe, ...prev.tables.journalEntries] : prev.tables.journalEntries,
+        auditLogs: [auditEntry, ...(prev.tables.auditLogs || [])]
       }
     }));
   };
@@ -6105,6 +6287,14 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       ]
     };
 
+    const auditEntry = createAuditEntry({
+      action: 'PAYMENT',
+      entityType: 'receivable',
+      entityId: id,
+      entityLabel: rec.name,
+      description: `تحصيل وسداد ${isFullySettled ? 'كامل' : 'دفعة من'} ذمة ${rec.name} بمبلغ ${settleAmount.toLocaleString()} ريال إلى ${acc?.name || 'الصندوق'}`
+    });
+
     setData(prev => ({
       ...prev,
       tables: {
@@ -6120,7 +6310,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           };
         }),
         financialTransactions: [trx, ...prev.tables.financialTransactions],
-        journalEntries: [je, ...prev.tables.journalEntries]
+        journalEntries: [je, ...prev.tables.journalEntries],
+        auditLogs: [auditEntry, ...(prev.tables.auditLogs || [])]
       }
     }));
   };
@@ -7002,12 +7193,21 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const deleteDeliveryTrip = (tripId: number) => {
+    const trip = (data.tables.deliveryTrips || []).find(t => t.id === tripId);
     cancelDeliveryTrip(tripId);
+    const deleteAudit = createAuditEntry({
+      action: 'DELETE',
+      entityType: 'deliveryTrip',
+      entityId: tripId,
+      entityLabel: trip?.tripNumber,
+      description: `حذف رحلة التوصيل #${trip?.tripNumber || tripId} نهائياً`
+    });
     setData(prev => ({
       ...prev,
       tables: {
         ...prev.tables,
-        deliveryTrips: (prev.tables.deliveryTrips || []).filter(t => t.id !== tripId)
+        deliveryTrips: (prev.tables.deliveryTrips || []).filter(t => t.id !== tripId),
+        auditLogs: [deleteAudit, ...(prev.tables.auditLogs || [])]
       }
     }));
   };
@@ -7772,15 +7972,20 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   // Audit Log Action
-  const addAuditLog = (action: string, entityType: string, description: string, entityId?: number) => {
-    const newLog: AuditLog = {
-      id: Date.now(),
+  const addAuditLog = (
+    action: string,
+    entityType: string,
+    description: string,
+    entityId?: number | string | null,
+    extra?: Partial<AuditLog>
+  ) => {
+    const newLog = createAuditEntry({
+      ...extra,
       action,
       entityType,
-      entityId: entityId || null,
       description,
-      createdAt: new Date().toISOString()
-    };
+      entityId: entityId ?? null
+    });
     setData(prev => ({
       ...prev,
       tables: {
@@ -7862,6 +8067,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         marketingChannels: (prev.tables.marketingChannels || []).map(ch => ch.id === channel.id ? channel : ch)
       }
     }));
+    addAuditLog('UPDATE', 'marketing_channel', `تعديل القناة التسويقية: ${channel.name}`, channel.id);
   };
 
   // Discount Codes Actions
@@ -7891,6 +8097,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         discountCodes: (prev.tables.discountCodes || []).map(dc => dc.id === code.id ? code : dc)
       }
     }));
+    addAuditLog('UPDATE', 'discount_code', `تعديل كود الخصم: ${code.code}`, code.id);
   };
 
   // Marketing Budget Actions
@@ -7919,6 +8126,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         marketingBudgets: (prev.tables.marketingBudgets || []).map(b => b.id === budget.id ? budget : b)
       }
     }));
+    addAuditLog('UPDATE', 'marketing_budget', `تعديل الميزانية التسويقية: ${budget.title}`, budget.id);
   };
 
   // Referral Actions
@@ -7963,6 +8171,12 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         })
       }
     }));
+    addAuditLog(
+      'UPDATE',
+      'referral',
+      `تحديث حالة الإحالة #${id} إلى ${status}${approveReward !== undefined ? (approveReward ? ' (مع اعتماد المكافأة)' : ' (بدون مكافأة)') : ''}`,
+      id
+    );
   };
 
   // Purchase Batch Actions (شراء الطلبات الجماعية من شي ان وعلي اكسبرس)
@@ -8217,14 +8431,13 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         return o;
       });
 
-      const newAuditLog: AuditLog = {
-        id: Date.now() + 10,
+      const newAuditLog: AuditLog = createAuditEntry({
         action: 'شراء جماعي',
         entityType: 'purchase_batch',
         entityId: batchId,
-        description: `تسجيل دفعة شراء جماعية ${batchNumber} من ${batchData.source} لعدد ${count} طلبات بإجمالي ${totalCost} ريال (المدفوع: ${paidAmount} ريال، المتبقي للمورد: ${remainingSupplierAmount} ريال)${isSplit ? ` [مجزأ: ${acc1?.name}: ${card1Amt}، ${acc2?.name}: ${card2Amt}]` : ''}`,
-        createdAt: new Date().toISOString()
-      };
+        entityLabel: batchNumber,
+        description: `تسجيل دفعة شراء جماعية ${batchNumber} من ${batchData.source} لعدد ${count} طلبات بإجمالي ${totalCost} ريال (المدفوع: ${paidAmount} ريال، المتبقي للمورد: ${remainingSupplierAmount} ريال)${isSplit ? ` [مجزأ: ${acc1?.name}: ${card1Amt}، ${acc2?.name}: ${card2Amt}]` : ''}`
+      });
 
       return {
         ...prev,
@@ -8525,16 +8738,15 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         return je;
       });
 
-      const newAuditLog: AuditLog = {
-        id: Date.now() + 10,
+      const newAuditLog: AuditLog = createAuditEntry({
         action: 'تعديل دفعة شراء',
         entityType: 'purchase_batch',
         entityId: id,
+        entityLabel: existing.batchNumber,
         description: `تعديل بيانات دفعة الشراء ${existing.batchNumber} (الإجمالي: ${newTotalCost}، المدفوع: ${newPaidAmount}، المتبقي للمورد: ${newRemaining}) وتحديث القيود والحركات المالية`,
         oldValue: `${existing.totalCost} ريال`,
-        newValue: `${newTotalCost} ريال`,
-        createdAt: new Date().toISOString()
-      };
+        newValue: `${newTotalCost} ريال`
+      });
 
       return {
         ...prev,
@@ -8657,14 +8869,13 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const nextPaid = currentPaid + payAmount;
     const nextRemaining = Math.max(0, totalCost - nextPaid);
 
-    const newAuditLog: AuditLog = {
-      id: nowId + 5,
+    const newAuditLog: AuditLog = createAuditEntry({
       action: 'سداد متبقي للمورد',
       entityType: 'purchase_batch',
       entityId: batch.id,
-      description: `سداد مبلغ ${payAmount.toLocaleString()} ريال للمورد (${supplierLabel}) عن دفعة ${batch.batchNumber} من حساب ${acc.name}. المتبقي الآن: ${nextRemaining.toLocaleString()} ريال`,
-      createdAt: new Date().toISOString()
-    };
+      entityLabel: batch.batchNumber,
+      description: `سداد مبلغ ${payAmount.toLocaleString()} ريال للمورد (${supplierLabel}) عن دفعة ${batch.batchNumber} من حساب ${acc.name}. المتبقي الآن: ${nextRemaining.toLocaleString()} ريال`
+    });
 
     setData(prev => {
       const nextBatches = (prev.tables.purchaseBatches || []).map(b => {
@@ -8795,14 +9006,13 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         return je;
       });
 
-      const auditLog: AuditLog = {
-        id: Date.now() + 50,
+      const auditLog: AuditLog = createAuditEntry({
         action: 'إلغاء دفعة شراء',
         entityType: 'purchase_batch',
         entityId: id,
-        description: `إلغاء دفعة الشراء ${target.batchNumber} واسترجاع المبلغ المدفوع (${targetTotalPaid.toLocaleString()} ريال) للحساب وإعادة الطلبات لقيد التنفيذ`,
-        createdAt: new Date().toISOString()
-      };
+        entityLabel: target.batchNumber,
+        description: `إلغاء دفعة الشراء ${target.batchNumber} واسترجاع المبلغ المدفوع (${targetTotalPaid.toLocaleString()} ريال) للحساب وإعادة الطلبات لقيد التنفيذ`
+      });
 
       return {
         ...prev,
@@ -8854,14 +9064,13 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         return true;
       });
 
-      const newAuditLog: AuditLog = {
-        id: Date.now(),
+      const newAuditLog: AuditLog = createAuditEntry({
         action: 'حذف دفعة شراء',
         entityType: 'purchase_batch',
         entityId: id,
-        description: `حذف دفعة الشراء #${target?.batchNumber || id} بمبلغ ${target?.totalCost || 0} ريال وإلغاء حركاتها وقيودها المحاسبية وإعادة الطلبات لحالة قيد التنفيذ`,
-        createdAt: new Date().toISOString()
-      };
+        entityLabel: target?.batchNumber,
+        description: `حذف دفعة الشراء #${target?.batchNumber || id} بمبلغ ${target?.totalCost || 0} ريال وإلغاء حركاتها وقيودها المحاسبية وإعادة الطلبات لحالة قيد التنفيذ`
+      });
 
       return {
         ...prev,
@@ -8893,11 +9102,20 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           { id: Date.now(), settingKey: key, settingValue: `"${value}"`, updatedAt: new Date().toISOString() }
         ];
       }
+      const auditEntry = createAuditEntry({
+        action: 'UPDATE_SETTING',
+        entityType: 'setting',
+        entityLabel: key,
+        description: `تحديث إعداد النظام: ${key}`,
+        oldValue: existing?.settingValue ?? null,
+        newValue: `"${value}"`
+      });
       return {
         ...prev,
         tables: {
           ...prev.tables,
-          appSettings: updatedSettings
+          appSettings: updatedSettings,
+          auditLogs: [auditEntry, ...(prev.tables.auditLogs || [])]
         }
       };
     });
@@ -8917,6 +9135,11 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const purgeAllDataToEmpty = () => {
+    const purgeLog = createAuditEntry({
+      action: 'PURGE',
+      entityType: 'system',
+      description: 'تصفير كافة الحركات والطلبات والقيود في النظام'
+    });
     const emptyData: TopStoreBackup = {
       ...INITIAL_DATA,
       createdAt: new Date().toISOString(),
@@ -8931,7 +9154,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         purchaseBatches: [],
         shipments: [],
         deliveryTrips: [],
-        otherReceivables: []
+        otherReceivables: [],
+        auditLogs: [purgeLog, ...(data.tables.auditLogs || [])]
       }
     };
     setData(emptyData);
@@ -8959,7 +9183,19 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       if (!parsed.tables || !parsed.tables.customers || !parsed.tables.accounts) {
         return { success: false, message: 'الملف ليس بنية نسخة احتياطية صالحة لـ TOP STORE' };
       }
-      setData(parsed);
+      const importLog = createAuditEntry({
+        action: 'IMPORT',
+        entityType: 'system',
+        description: `استيراد واسترجاع نسخة احتياطية (${parsed.tables.customers?.length || 0} عميل، ${parsed.tables.orders?.length || 0} طلب)`
+      });
+      const existingLogs = Array.isArray(parsed.tables.auditLogs) ? parsed.tables.auditLogs : [];
+      setData({
+        ...parsed,
+        tables: {
+          ...parsed.tables,
+          auditLogs: [importLog, ...existingLogs]
+        }
+      });
       return { success: true, message: 'تم استرجاع النسخة الاحتياطية بنجاح!' };
     } catch (err) {
       return { success: false, message: 'حدث خطأ أثناء قراءة ملف JSON' };

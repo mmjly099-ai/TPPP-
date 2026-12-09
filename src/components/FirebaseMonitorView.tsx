@@ -145,8 +145,31 @@ export const FirebaseMonitorView: React.FC = () => {
 
   const mergedDevices = React.useMemo(() => {
     const map = new Map<string, DeviceSyncRecord>();
-    serverDevices.forEach((d) => map.set(d.deviceId, d));
-    cloudDevices.forEach((d) => {
+    const normalizeDevice = (raw: Partial<DeviceSyncRecord> | null | undefined, idx: number): DeviceSyncRecord | null => {
+      if (!raw || typeof raw !== 'object') return null;
+      const deviceId = String(raw.deviceId || `unknown_${idx}`);
+      return {
+        deviceId,
+        deviceName: String(raw.deviceName || 'جهاز متزامن'),
+        deviceType: raw.deviceType === 'mobile' || raw.deviceType === 'tablet' ? raw.deviceType : 'desktop',
+        browser: String(raw.browser || ''),
+        os: String(raw.os || 'غير محدد'),
+        ip: raw.ip,
+        lastSyncAt: String(raw.lastSyncAt || ''),
+        syncType: raw.syncType || 'pull',
+        syncStatus: raw.syncStatus || 'success',
+        recordsCount: raw.recordsCount,
+        latencyMs: raw.latencyMs
+      };
+    };
+
+    serverDevices.forEach((raw, idx) => {
+      const d = normalizeDevice(raw, idx);
+      if (d) map.set(d.deviceId, d);
+    });
+    cloudDevices.forEach((raw, idx) => {
+      const d = normalizeDevice(raw, idx);
+      if (!d) return;
       const existing = map.get(d.deviceId);
       if (
         !existing ||
@@ -750,8 +773,9 @@ export const FirebaseMonitorView: React.FC = () => {
                   </td>
                 </tr>
               ) : (
-                mergedDevices.map((dev) => {
+                mergedDevices.map((dev, index) => {
                   const isCurrent = dev.deviceId === currentDevice.deviceId;
+                  const syncType = String(dev.syncType || 'pull');
                   const DevIcon =
                     dev.deviceType === 'mobile'
                       ? Smartphone
@@ -760,7 +784,7 @@ export const FirebaseMonitorView: React.FC = () => {
                       : Laptop;
 
                   return (
-                    <tr key={dev.deviceId} className={isCurrent ? 'bg-amber-50/40' : 'hover:bg-slate-50'}>
+                    <tr key={dev.deviceId || `dev_${index}`} className={isCurrent ? 'bg-amber-50/40' : 'hover:bg-slate-50'}>
                       <td className="py-3 px-4">
                         <div className="flex items-center gap-2.5">
                           <div className="w-8 h-8 rounded-lg bg-slate-100 text-slate-700 flex items-center justify-center shrink-0">
@@ -768,7 +792,7 @@ export const FirebaseMonitorView: React.FC = () => {
                           </div>
                           <div>
                             <div className="font-bold text-slate-900 flex items-center gap-1.5">
-                              <span>{dev.deviceName}</span>
+                              <span>{dev.deviceName || 'جهاز متزامن'}</span>
                               {isCurrent && (
                                 <span className="text-[10px] bg-amber-100 text-amber-800 px-1.5 py-0.5 rounded font-bold">
                                   هذا الجهاز
@@ -781,28 +805,28 @@ export const FirebaseMonitorView: React.FC = () => {
                       </td>
                       <td className="py-3 px-4 text-slate-600">
                         <div>{dev.os || 'غير محدد'}</div>
-                        <div className="text-[11px] text-slate-400">{dev.browser}</div>
+                        <div className="text-[11px] text-slate-400">{dev.browser || '—'}</div>
                       </td>
                       <td className="py-3 px-4">
                         <span
                           className={`inline-block px-2 py-0.5 rounded text-[11px] font-bold ${
-                            dev.syncType.startsWith('firebase')
+                            syncType.startsWith('firebase')
                               ? 'bg-orange-50 text-orange-700 border border-orange-200'
                               : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
                           }`}
                         >
-                          {dev.syncType === 'firebase_push'
+                          {syncType === 'firebase_push'
                             ? 'مزامنة Firestore ذرية'
-                            : dev.syncType === 'firebase_pull'
+                            : syncType === 'firebase_pull'
                             ? 'سحب Firestore'
-                            : dev.syncType === 'push'
+                            : syncType === 'push'
                             ? 'رفع للسيرفر'
                             : 'سحب من السيرفر'}
                         </span>
                       </td>
                       <td className="py-3 px-4 font-mono text-slate-700">
                         {dev.recordsCount
-                          ? `${dev.recordsCount.orders} طلب / ${dev.recordsCount.customers} عميل`
+                          ? `${dev.recordsCount.orders ?? 0} طلب / ${dev.recordsCount.customers ?? 0} عميل`
                           : '—'}
                       </td>
                       <td className="py-3 px-4">

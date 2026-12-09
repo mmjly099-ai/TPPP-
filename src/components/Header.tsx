@@ -12,7 +12,8 @@ import {
   Lock,
   Activity,
   Cloud,
-  BookOpen
+  BookOpen,
+  History
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 import { useFirebase } from '../firebase/FirebaseContext';
@@ -218,6 +219,16 @@ export const Header: React.FC<HeaderProps> = ({
 
             {onNavigate && (
               <button
+                onClick={() => onNavigate('audit-log')}
+                className="w-8 h-8 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 flex items-center justify-center transition-colors cursor-pointer"
+                title="سجل النشاط والتدقيق"
+              >
+                <History className="w-3.5 h-3.5" />
+              </button>
+            )}
+
+            {onNavigate && (
+              <button
                 onClick={() => onNavigate('firebase-monitor')}
                 className={`w-8 h-8 rounded-lg border flex items-center justify-center transition-colors cursor-pointer ${
                   syncConflicts.length > 0
@@ -398,6 +409,18 @@ export const Header: React.FC<HeaderProps> = ({
                 </button>
               )}
             </div>
+
+            {onNavigate && (
+              <button
+                id="btn-quick-audit-log"
+                onClick={() => onNavigate('audit-log')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-200 text-xs font-bold transition-colors cursor-pointer"
+                title="عرض سجل النشاط والتدقيق ومعرفة من سجل كل عملية"
+              >
+                <History className="w-3.5 h-3.5 text-slate-700" />
+                <span>سجل النشاط</span>
+              </button>
+            )}
 
             {onLock && (
               <button

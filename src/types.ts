@@ -607,16 +607,26 @@ export interface AuditLog {
   id: number;
   actorId?: number | null;
   performedBy?: string;
+  actorName?: string;
+  actorRole?: SyncAuthRole | string;
+  actorRoleLabel?: string;
+  deviceId?: string;
+  deviceName?: string;
+  deviceType?: 'desktop' | 'mobile' | 'tablet' | string;
   action: string;
   entityType: string;
-  entityId?: number | null;
+  entityId?: number | string | null;
+  entityLabel?: string;
   description: string;
+  details?: string;
   notes?: string;
   oldValue?: string | null;
   previousValue?: string | null;
   newValue?: string | null;
   beforeData?: any;
   afterData?: any;
+  metadata?: Record<string, any>;
+  timestamp?: string;
   createdAt: string;
 }
 

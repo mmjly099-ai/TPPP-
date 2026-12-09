@@ -22,7 +22,8 @@ import {
   CalendarDays,
   Bike,
   Activity,
-  Banknote
+  Banknote,
+  History
 } from 'lucide-react';
 import { NavTab } from '../Navigation';
 import { useStore } from '../../context/StoreContext';
@@ -43,7 +44,7 @@ export const MobileAllSectionsSheet: React.FC<MobileAllSectionsSheetProps> = ({
   onSelectTab,
   onOpenBackup
 }) => {
-  const { orders, accounts, otherReceivables, customers, payments } = useStore();
+  const { orders, accounts, otherReceivables, customers, payments, auditLogs } = useStore();
   const [searchTerm, setSearchTerm] = useState('');
 
   if (!isOpen) return null;
@@ -215,6 +216,14 @@ export const MobileAllSectionsSheet: React.FC<MobileAllSectionsSheetProps> = ({
           color: 'bg-indigo-50 text-indigo-700 border-indigo-200'
         },
         {
+          id: 'audit-log',
+          label: 'سجل النشاط والتدقيق',
+          description: 'كل عملية مسجلة بالنظام ومن قام بتسجيلها ووقتها وجهازها',
+          icon: History,
+          badge: auditLogs.length > 0 ? `${auditLogs.length} عملية` : undefined,
+          color: 'bg-slate-100 text-slate-800 border-slate-300'
+        },
+        {
           id: 'firebase-monitor',
           label: 'مراقبة ومزامنة Firebase',
           description: 'حالة اتصال Cloud Firestore والمزامنة التلقائية بين اللابتوب والجوال بكلمة المرور',
@@ -268,7 +277,9 @@ export const MobileAllSectionsSheet: React.FC<MobileAllSectionsSheetProps> = ({
         {/* Header */}
         <div className="flex items-center justify-between pb-3 border-b border-slate-100">
           <div>
-            <h3 className="text-base font-bold text-slate-900">جميع أقسام توب ستور (14)</h3>
+            <h3 className="text-base font-bold text-slate-900">
+              جميع أقسام توب ستور ({sections.reduce((total, grp) => total + grp.items.length, 0)})
+            </h3>
             <p className="text-xs text-slate-500">انتقال فوري وسريع بين جميع وظائف النظام</p>
           </div>
           <button

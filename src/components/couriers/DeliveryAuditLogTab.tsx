@@ -28,29 +28,34 @@ export const DeliveryAuditLogTab: React.FC<DeliveryAuditLogTabProps> = ({
 
   // Delivery-related logs
   const deliveryLogs = useMemo(() => {
-    return auditLogs.filter(
-      log =>
+    return auditLogs.filter((log) => {
+      const text = log.description || log.details || '';
+      return (
         log.entityType === 'deliveryOrder' ||
         log.entityType === 'courier' ||
         log.entityType === 'courierSettlement' ||
         log.entityType === 'deliveryCashCollection' ||
         log.entityType === 'deliveryTrip' ||
-        log.details.includes('توصيل') ||
-        log.details.includes('موصل') ||
-        log.details.includes('تسوية')
-    );
+        text.includes('توصيل') ||
+        text.includes('موصل') ||
+        text.includes('تسوية')
+      );
+    });
   }, [auditLogs]);
 
   const filteredLogs = useMemo(() => {
     if (!searchTerm.trim()) return deliveryLogs;
     const term = searchTerm.toLowerCase();
-    return deliveryLogs.filter(
-      l =>
-        l.details.toLowerCase().includes(term) ||
+    return deliveryLogs.filter((l) => {
+      const text = (l.description || l.details || '').toLowerCase();
+      return (
+        text.includes(term) ||
         l.action.toLowerCase().includes(term) ||
         l.entityType.toLowerCase().includes(term) ||
+        (l.actorRoleLabel && l.actorRoleLabel.toLowerCase().includes(term)) ||
         (l.performedBy && l.performedBy.toLowerCase().includes(term))
-    );
+      );
+    });
   }, [deliveryLogs, searchTerm]);
 
   return (
@@ -186,10 +191,13 @@ export const DeliveryAuditLogTab: React.FC<DeliveryAuditLogTabProps> = ({
                     ? 'bg-amber-50 text-amber-700 border-amber-200'
                     : 'bg-rose-50 text-rose-700 border-rose-200';
 
+                const rawDate = log.createdAt || log.timestamp || new Date().toISOString();
+                const displayDesc = log.description || log.details || '';
+
                 return (
                   <tr key={log.id} className="hover:bg-slate-50/70">
                     <td className="py-3 px-3.5 font-mono text-slate-600 whitespace-nowrap">
-                      {new Date(log.timestamp).toLocaleString('ar-YE', {
+                      {new Date(rawDate).toLocaleString('ar-YE', {
                         year: 'numeric',
                         month: 'short',
                         day: 'numeric',
@@ -200,7 +208,7 @@ export const DeliveryAuditLogTab: React.FC<DeliveryAuditLogTabProps> = ({
                     <td className="py-3 px-3.5 font-bold text-slate-800 whitespace-nowrap">
                       <div className="flex items-center gap-1.5">
                         <User className="w-3.5 h-3.5 text-slate-400" />
-                        <span>{log.performedBy || 'إدارة توب ستور'}</span>
+                        <span>{log.actorRoleLabel || log.performedBy || 'إدارة توب ستور'}</span>
                       </div>
                     </td>
                     <td className="py-3 px-3.5 font-bold whitespace-nowrap">
@@ -212,7 +220,7 @@ export const DeliveryAuditLogTab: React.FC<DeliveryAuditLogTabProps> = ({
                       {log.entityType}
                     </td>
                     <td className="py-3 px-3.5 text-slate-900 font-medium">
-                      {log.details}
+                      {displayDesc}
                     </td>
                   </tr>
                 );
