@@ -23,7 +23,8 @@ import {
   Bike,
   Activity,
   Banknote,
-  History
+  History,
+  FileSpreadsheet
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 
@@ -37,6 +38,7 @@ export type NavTab =
   | 'purchase-batches'
   | 'marketing'
   | 'customers'
+  | 'customer-statement'
   | 'workers'
   | 'accounts'
   | 'expenses'
@@ -169,6 +171,13 @@ export const Navigation: React.FC<NavigationProps> = ({
       description: 'سجل العملاء، مديونياتهم، وكشوفات الحسابات التفصيلية للطباعة',
       icon: Users,
       badge: customers.length,
+      color: 'blue'
+    },
+    {
+      id: 'customer-statement',
+      label: 'كشف حساب العميل',
+      description: 'كشوفات حسابات العملاء بخيارات مع الدفعات، بدون الدفعات، جميع الحركات، وتحديد الطلبات',
+      icon: FileSpreadsheet,
       color: 'blue'
     },
     {

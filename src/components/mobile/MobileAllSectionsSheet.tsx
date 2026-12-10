@@ -23,7 +23,8 @@ import {
   Bike,
   Activity,
   Banknote,
-  History
+  History,
+  FileSpreadsheet
 } from 'lucide-react';
 import { NavTab } from '../Navigation';
 import { useStore } from '../../context/StoreContext';
@@ -132,6 +133,13 @@ export const MobileAllSectionsSheet: React.FC<MobileAllSectionsSheetProps> = ({
           icon: Users,
           badge: `${customers.length} عميل`,
           color: 'bg-blue-50 text-blue-700 border-blue-200'
+        },
+        {
+          id: 'customer-statement',
+          label: 'كشف حساب العميل',
+          description: 'كشف حساب مع الدفعات، بدون الدفعات، جميع الحركات وتحديد الطلبات',
+          icon: FileSpreadsheet,
+          color: 'bg-sky-50 text-sky-700 border-sky-200'
         },
         {
           id: 'shipments',

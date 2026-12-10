@@ -23,6 +23,7 @@ import { InvoicesView } from './components/InvoicesView';
 import { WorkersView } from './components/WorkersView';
 import { FirebaseMonitorView } from './components/FirebaseMonitorView';
 import { AuditLogView } from './components/AuditLogView';
+import { CustomerStatementView } from './components/CustomerStatementView';
 import { SystemLockScreen } from './components/auth/SystemLockScreen';
 import { OfflineIndicator } from './components/common/OfflineIndicator';
 import { getActiveActorInfo, getAuthHeaders } from './utils/authSession';
@@ -139,6 +140,7 @@ const MainApp: React.FC = () => {
 
   // Contextual modal selections
   const [statementCustomer, setStatementCustomer] = useState<Customer | null>(null);
+  const [statementSectionCustomerId, setStatementSectionCustomerId] = useState<number | null>(null);
   const [invoiceOrder, setInvoiceOrder] = useState<Order | null>(null);
   const [isInvoiceGeneratorOpen, setIsInvoiceGeneratorOpen] = useState(false);
   const [receiptPayment, setReceiptPayment] = useState<Payment | null>(null);
@@ -374,8 +376,22 @@ const MainApp: React.FC = () => {
               onOpenNewCustomer={() => setIsNewCustomerOpen(true)}
               onOpenPaymentForCustomer={handleOpenPaymentForCustomer}
               onViewStatement={customer => setStatementCustomer(customer)}
+              onOpenStatementSection={customer => {
+                setStatementSectionCustomerId(customer.id);
+                setActiveTab('customer-statement');
+              }}
               onOpenOrderInvoice={handleOpenOrderInvoice}
               onOpenReceipt={handleOpenReceipt}
+            />
+          )}
+
+          {activeTab === 'customer-statement' && (
+            <CustomerStatementView
+              initialCustomerId={statementSectionCustomerId}
+              onOpenPaymentForCustomer={handleOpenPaymentForCustomer}
+              onOpenOrderInvoice={handleOpenOrderInvoice}
+              onOpenReceipt={handleOpenReceipt}
+              onEditPayment={handleEditPayment}
             />
           )}
 

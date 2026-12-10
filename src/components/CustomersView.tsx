@@ -11,7 +11,8 @@ import {
   ExternalLink,
   ChevronLeft,
   CheckCircle,
-  AlertCircle
+  AlertCircle,
+  FileSpreadsheet
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 import { Customer, Order, Payment } from '../types';
@@ -22,6 +23,7 @@ interface CustomersViewProps {
   onOpenPaymentForCustomer: (customer: Customer, order?: Order) => void;
   onViewCustomerStatement?: (customer: Customer) => void;
   onViewStatement?: (customer: Customer) => void;
+  onOpenStatementSection?: (customer: Customer) => void;
   onOpenOrderInvoice?: (order: Order) => void;
   onOpenReceipt?: (payment: Payment) => void;
 }
@@ -31,6 +33,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
   onOpenPaymentForCustomer,
   onViewCustomerStatement,
   onViewStatement,
+  onOpenStatementSection,
   onOpenOrderInvoice,
   onOpenReceipt
 }) => {
@@ -223,11 +226,22 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                         <button
                           onClick={() => handleStatementClick(customer)}
                           className="px-2 py-1 rounded-md bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold flex items-center gap-1 transition-colors cursor-pointer"
-                          title="كشف حساب العميل"
+                          title="كشف حساب العميل السريع"
                         >
                           <FileText className="w-3.5 h-3.5" />
-                          <span>كشف حساب</span>
+                          <span>كشف سريع</span>
                         </button>
+
+                        {onOpenStatementSection && (
+                          <button
+                            onClick={() => onOpenStatementSection(customer)}
+                            className="px-2 py-1 rounded-md bg-sky-50 hover:bg-sky-100 text-sky-800 text-xs font-semibold flex items-center gap-1 transition-colors cursor-pointer"
+                            title="فتح قسم كشف الحساب المفصل وتحديد الطلبات"
+                          >
+                            <FileSpreadsheet className="w-3.5 h-3.5" />
+                            <span>تحديد طلبات</span>
+                          </button>
+                        )}
 
                         <button
                           onClick={() => onOpenPaymentForCustomer(customer)}
