@@ -34,6 +34,7 @@ import {
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 import { PurchaseBatch, Order, Account } from '../types';
+import { ConfirmDialog } from './common/ConfirmDialog';
 
 export const PurchaseBatchesView: React.FC = () => {
   const {
@@ -53,6 +54,7 @@ export const PurchaseBatchesView: React.FC = () => {
   const [editingBatch, setEditingBatch] = useState<PurchaseBatch | null>(null);
   const [payingBatch, setPayingBatch] = useState<PurchaseBatch | null>(null);
   const [deletingBatch, setDeletingBatch] = useState<PurchaseBatch | null>(null);
+  const [cancellingBatch, setCancellingBatch] = useState<PurchaseBatch | null>(null);
   const [completedBatchSummary, setCompletedBatchSummary] = useState<{
     source: string;
     supplierName?: string | null;
@@ -669,11 +671,7 @@ export const PurchaseBatchesView: React.FC = () => {
 
                       {!isCancelled && (
                         <button
-                          onClick={() => {
-                            if (confirm(`هل أنت متأكد من إلغاء دفعة الشراء ${batch.batchNumber}؟ سيتم استرجاع الرصيد وإعادة الطلبات لحالة قيد التنفيذ.`)) {
-                              cancelPurchaseBatch(batch.id);
-                            }
-                          }}
+                          onClick={() => setCancellingBatch(batch)}
                           className="px-2.5 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold transition cursor-pointer flex items-center gap-1"
                           title="إلغاء دفعة الشراء"
                         >
@@ -1244,6 +1242,26 @@ export const PurchaseBatchesView: React.FC = () => {
           }}
         />
       )}
+
+      <ConfirmDialog
+        isOpen={cancellingBatch !== null}
+        title="تأكيد إلغاء دفعة الشراء"
+        message={
+          cancellingBatch
+            ? `هل أنت متأكد من إلغاء دفعة الشراء ${cancellingBatch.batchNumber}؟ سيتم استرجاع الرصيد وإعادة الطلبات لحالة قيد التنفيذ.`
+            : ''
+        }
+        confirmLabel="نعم، إلغاء الدفعة"
+        cancelLabel="تراجع"
+        variant="danger"
+        onConfirm={() => {
+          if (cancellingBatch) {
+            cancelPurchaseBatch(cancellingBatch.id);
+          }
+          setCancellingBatch(null);
+        }}
+        onCancel={() => setCancellingBatch(null)}
+      />
 
     </div>
   );

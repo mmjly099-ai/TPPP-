@@ -26,7 +26,7 @@ import {
 import { useStore } from '../context/StoreContext';
 import { useFirebase, CloudAuditEntry } from '../firebase/FirebaseContext';
 import { AuditLog } from '../types';
-import { getActiveActorInfo, getRoleArabicLabel } from '../utils/authSession';
+import { getActiveActorInfo, getAdminAccountFallbackLabel } from '../utils/authSession';
 
 type ActionCategory = 'all' | 'create' | 'update' | 'delete' | 'cancel' | 'financial' | 'auth';
 type ViewSourceTab = 'system' | 'cloud';
@@ -250,23 +250,24 @@ function getLogTimestamp(log: AuditLog): string {
   return log.createdAt || log.timestamp || '';
 }
 
-function getLogRoleDisplay(log: AuditLog): {
-  roleCode: string;
-  roleLabel: string;
+function getLogActorDisplay(log: AuditLog): {
+  accountKey: string;
+  actorLabel: string;
   deviceName: string;
   deviceType: string;
 } {
-  const roleCode = log.actorRole || '';
-  const roleLabel =
+  const accountKey = log.actorAccountKey || '';
+  const rawName = (log.actorName || log.performedBy || '').trim();
+  const actorLabel =
+    rawName ||
+    (accountKey ? getAdminAccountFallbackLabel(accountKey) : '') ||
     log.actorRoleLabel ||
-    (roleCode ? getRoleArabicLabel(roleCode) : '') ||
-    (log.performedBy || '').trim() ||
-    'مستخدم النظام';
+    'سجل تاريخي';
   const deviceName = (log.deviceName || '').trim();
   const deviceType = (log.deviceType || '').trim();
   return {
-    roleCode,
-    roleLabel,
+    accountKey,
+    actorLabel,
     deviceName,
     deviceType
   };
@@ -301,7 +302,7 @@ export const AuditLogView: React.FC = () => {
 
   const [sourceTab, setSourceTab] = useState<ViewSourceTab>('system');
   const [searchTerm, setSearchTerm] = useState('');
-  const [roleFilter, setRoleFilter] = useState<string>('all');
+  const [accountFilter, setAccountFilter] = useState<string>('all');
   const [deviceFilter, setDeviceFilter] = useState<string>('all');
   const [actionCategoryFilter, setActionCategoryFilter] = useState<ActionCategory>('all');
   const [sectionFilter, setSectionFilter] = useState<string>('all');
@@ -373,9 +374,9 @@ export const AuditLogView: React.FC = () => {
       if (cls.category === 'delete' || cls.category === 'cancel' || cls.category === 'update') {
         sensitiveCount++;
       }
-      const roleInfo = getLogRoleDisplay(log);
-      if (roleInfo.roleLabel) rolesSet.add(roleInfo.roleLabel);
-      if (roleInfo.deviceName) devicesSet.add(roleInfo.deviceName);
+      const actorDisp = getLogActorDisplay(log);
+      if (actorDisp.actorLabel) rolesSet.add(actorDisp.actorLabel);
+      if (actorDisp.deviceName) devicesSet.add(actorDisp.deviceName);
     });
 
     return {
@@ -387,18 +388,35 @@ export const AuditLogView: React.FC = () => {
     };
   }, [sortedLogs]);
 
+  const uniqueActorAccounts = useMemo(() => {
+    const map = new Map<string, string>();
+    sortedLogs.forEach(log => {
+      if (log.actorAccountKey === 'admin_1' || log.actorAccountKey === 'admin_2') {
+        const label = (log.actorName || log.performedBy || '').trim() || getAdminAccountFallbackLabel(log.actorAccountKey);
+        if (!map.has(log.actorAccountKey)) {
+          map.set(log.actorAccountKey, label);
+        }
+      }
+    });
+    return Array.from(map.entries()).map(([key, label]) => ({ key, label }));
+  }, [sortedLogs]);
+
   // Filtered logs
   const filteredLogs = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
     return sortedLogs.filter(log => {
-      const roleInfo = getLogRoleDisplay(log);
+      const actorDisp = getLogActorDisplay(log);
       const cls = classifyAction(log.action);
       const sec = getEntityTypeLabel(log.entityType);
       const ts = getLogTimestamp(log);
       const dateOnly = ts ? ts.split('T')[0] : '';
 
-      if (roleFilter !== 'all' && roleInfo.roleCode !== roleFilter) return false;
-      if (deviceFilter !== 'all' && roleInfo.deviceName !== deviceFilter) return false;
+      if (accountFilter === 'historical') {
+        if (log.actorAccountKey === 'admin_1' || log.actorAccountKey === 'admin_2') return false;
+      } else if (accountFilter !== 'all' && actorDisp.accountKey !== accountFilter) {
+        return false;
+      }
+      if (deviceFilter !== 'all' && actorDisp.deviceName !== deviceFilter) return false;
       if (actionCategoryFilter !== 'all' && cls.category !== actionCategoryFilter) return false;
       if (sectionFilter !== 'all' && sec.key !== sectionFilter) return false;
       if (fromDate && dateOnly && dateOnly < fromDate) return false;
@@ -412,9 +430,10 @@ export const AuditLogView: React.FC = () => {
           log.action,
           cls.label,
           sec.label,
-          roleInfo.roleLabel,
-          roleInfo.roleCode,
-          roleInfo.deviceName,
+          actorDisp.actorLabel,
+          actorDisp.accountKey,
+          log.actorIdentifier,
+          actorDisp.deviceName,
           log.entityLabel,
           log.entityId != null ? String(log.entityId) : '',
           log.oldValue,
@@ -431,7 +450,7 @@ export const AuditLogView: React.FC = () => {
   }, [
     sortedLogs,
     searchTerm,
-    roleFilter,
+    accountFilter,
     deviceFilter,
     actionCategoryFilter,
     sectionFilter,
@@ -446,7 +465,7 @@ export const AuditLogView: React.FC = () => {
 
   const hasActiveFilters =
     Boolean(searchTerm.trim()) ||
-    roleFilter !== 'all' ||
+    accountFilter !== 'all' ||
     deviceFilter !== 'all' ||
     actionCategoryFilter !== 'all' ||
     sectionFilter !== 'all' ||
@@ -455,7 +474,7 @@ export const AuditLogView: React.FC = () => {
 
   const resetFilters = () => {
     setSearchTerm('');
-    setRoleFilter('all');
+    setAccountFilter('all');
     setDeviceFilter('all');
     setActionCategoryFilter('all');
     setSectionFilter('all');
@@ -472,7 +491,7 @@ export const AuditLogView: React.FC = () => {
     const headers = [
       'التاريخ',
       'الوقت',
-      'الدور الوظيفي للمستخدم',
+      'الحساب الإداري (المنفّذ)',
       'الجهاز',
       'نوع العملية',
       'القسم',
@@ -489,14 +508,14 @@ export const AuditLogView: React.FC = () => {
 
     const rows = filteredLogs.map(log => {
       const dt = formatDateTimeArabic(getLogTimestamp(log));
-      const roleInfo = getLogRoleDisplay(log);
+      const actorDisp = getLogActorDisplay(log);
       const cls = classifyAction(log.action);
       const sec = getEntityTypeLabel(log.entityType);
       return [
         dt.date,
         dt.time,
-        roleInfo.roleLabel,
-        roleInfo.deviceName || 'غير محدد',
+        actorDisp.actorLabel,
+        actorDisp.deviceName || 'غير محدد',
         cls.label,
         sec.label,
         log.entityLabel || (log.entityId != null ? `#${log.entityId}` : ''),
@@ -537,13 +556,13 @@ export const AuditLogView: React.FC = () => {
                 سجل النشاط والتدقيق المحاسبي
               </h2>
               <p className="text-xs text-slate-500">
-                توثيق تلقائي لكل عملية مالية وإدارية مع اعتماد الدور الوظيفي للمستخدم والجهاز المسجِّل
+                توثيق تلقائي لكل عملية مالية وإدارية مع اعتماد الحساب الإداري المنفّذ والجهاز المسجِّل
               </p>
             </div>
           </div>
         </div>
 
-        {/* Active Role Display & Actions */}
+        {/* Active Account Display & Actions */}
         <div className="flex flex-wrap items-center gap-2.5">
           <div className="flex items-center gap-2.5 px-3 py-2 rounded-xl bg-slate-50 border border-slate-200">
             <div className="w-8 h-8 rounded-lg bg-amber-100 text-amber-900 flex items-center justify-center shrink-0">
@@ -551,7 +570,7 @@ export const AuditLogView: React.FC = () => {
             </div>
             <div className="text-xs">
               <div className="font-bold text-slate-900">
-                الدور الحالي: {actorInfo.actorRoleLabel}
+                الحساب النشط: {actorInfo.performedBy}
               </div>
               <div className="text-[11px] text-slate-500 flex items-center gap-1 mt-0.5">
                 <ActiveDeviceIcon className="w-3 h-3 inline text-slate-400" />
@@ -599,9 +618,9 @@ export const AuditLogView: React.FC = () => {
         </div>
 
         <div className="bg-white border border-slate-200 rounded-2xl p-4">
-          <div className="text-xs text-slate-500 font-semibold">الأدوار والأجهزة النشطة</div>
+          <div className="text-xs text-slate-500 font-semibold">الحسابات والأجهزة النشطة</div>
           <div className="text-2xl font-extrabold text-slate-900 mt-1 font-mono tabular-nums">
-            {metrics.rolesCount} <span className="text-xs font-semibold text-slate-500">أدوار</span>
+            {metrics.rolesCount} <span className="text-xs font-semibold text-slate-500">حساب</span>
             {' · '}
             {metrics.devicesCount} <span className="text-xs font-semibold text-slate-500">جهاز</span>
           </div>
@@ -729,26 +748,28 @@ export const AuditLogView: React.FC = () => {
                     setSearchTerm(e.target.value);
                     setVisibleLimit(50);
                   }}
-                  placeholder="بحث في الوصف، الدور الوظيفي، الجهاز، أو رقم الطلب/السند..."
+                  placeholder="بحث في الوصف، اسم الحساب الإداري، الجهاز، أو رقم الطلب/السند..."
                   className="w-full pr-9 pl-3 py-2 text-xs rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:outline-none focus:border-amber-500"
                 />
               </div>
 
-              {/* Filter by Role */}
+              {/* Filter by Admin Account */}
               <select
-                value={roleFilter}
+                value={accountFilter}
                 onChange={e => {
-                  setRoleFilter(e.target.value);
+                  setAccountFilter(e.target.value);
                   setVisibleLimit(50);
                 }}
                 className="px-3 py-2 text-xs font-semibold rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:outline-none focus:border-amber-500"
               >
-                <option value="all">دور المستخدم (المنفّذ): الكل</option>
-                <option value="owner">المالك / المدير العام</option>
-                <option value="accountant">محاسب</option>
-                <option value="manager">مدير تشغيل</option>
-                <option value="cashier">أمين صندوق</option>
-                <option value="viewer">مشاهد فقط</option>
+                <option value="all">الحساب الإداري (المنفّذ): الكل</option>
+                <option value="admin_1">
+                  {uniqueActorAccounts.find(a => a.key === 'admin_1')?.label || 'المسؤول الأول (Admin 1)'}
+                </option>
+                <option value="admin_2">
+                  {uniqueActorAccounts.find(a => a.key === 'admin_2')?.label || 'المسؤول الثاني (Admin 2)'}
+                </option>
+                <option value="historical">سجلات تاريخية / نظامية سابقة</option>
               </select>
 
               {/* Filter by Device */}
@@ -886,7 +907,7 @@ export const AuditLogView: React.FC = () => {
                     <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-bold">
                       <tr>
                         <th className="py-3 px-4 whitespace-nowrap">التاريخ والوقت</th>
-                        <th className="py-3 px-4 whitespace-nowrap">دور المستخدم (المنفّذ)</th>
+                        <th className="py-3 px-4 whitespace-nowrap">الحساب الإداري (المنفّذ)</th>
                         <th className="py-3 px-4 whitespace-nowrap">نوع العملية</th>
                         <th className="py-3 px-4 whitespace-nowrap">القسم</th>
                         <th className="py-3 px-4">تفاصيل العملية</th>
@@ -896,10 +917,10 @@ export const AuditLogView: React.FC = () => {
                     <tbody className="divide-y divide-slate-100">
                       {visibleLogs.map((log, index) => {
                         const dt = formatDateTimeArabic(getLogTimestamp(log));
-                        const roleInfo = getLogRoleDisplay(log);
+                        const actorDisp = getLogActorDisplay(log);
                         const cls = classifyAction(log.action);
                         const sec = getEntityTypeLabel(log.entityType);
-                        const DevIcon = getDeviceIcon(roleInfo.deviceType);
+                        const DevIcon = getDeviceIcon(actorDisp.deviceType);
                         const ActionIcon = cls.Icon;
                         const rowKey = `${log.id}_${index}`;
                         const hasDetails = Boolean(
@@ -921,11 +942,16 @@ export const AuditLogView: React.FC = () => {
                               </td>
 
                               <td className="py-3 px-4 min-w-[190px]">
-                                <div className="font-bold text-slate-900">{roleInfo.roleLabel}</div>
-                                {roleInfo.deviceName && (
+                                <div className="font-bold text-slate-900">{actorDisp.actorLabel}</div>
+                                {actorDisp.accountKey && (
+                                  <div className="text-[10px] font-mono text-emerald-700 mt-0.5">
+                                    {actorDisp.accountKey}
+                                  </div>
+                                )}
+                                {actorDisp.deviceName && (
                                   <div className="text-[11px] text-slate-500 mt-0.5 flex items-center gap-1">
                                     <DevIcon className="w-3 h-3 text-slate-400 shrink-0" />
-                                    <span>{roleInfo.deviceName}</span>
+                                    <span>{actorDisp.deviceName}</span>
                                   </div>
                                 )}
                               </td>
@@ -1043,10 +1069,10 @@ export const AuditLogView: React.FC = () => {
               <div className="md:hidden space-y-2.5">
                 {visibleLogs.map((log, index) => {
                   const dt = formatDateTimeArabic(getLogTimestamp(log));
-                  const roleInfo = getLogRoleDisplay(log);
+                  const actorDisp = getLogActorDisplay(log);
                   const cls = classifyAction(log.action);
                   const sec = getEntityTypeLabel(log.entityType);
-                  const DevIcon = getDeviceIcon(roleInfo.deviceType);
+                  const DevIcon = getDeviceIcon(actorDisp.deviceType);
                   const ActionIcon = cls.Icon;
                   const rowKey = `mob_${log.id}_${index}`;
                   const hasDetails = Boolean(
@@ -1081,10 +1107,10 @@ export const AuditLogView: React.FC = () => {
 
                       <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 text-[11px] text-slate-500">
                         <div>
-                          <span className="font-bold text-slate-800">{roleInfo.roleLabel}</span>
-                          {roleInfo.deviceName && (
+                          <span className="font-bold text-slate-800">{actorDisp.actorLabel}</span>
+                          {actorDisp.deviceName && (
                             <span className="inline-flex items-center gap-1 mr-1.5">
-                              · <DevIcon className="w-3 h-3" /> {roleInfo.deviceName}
+                              · <DevIcon className="w-3 h-3" /> {actorDisp.deviceName}
                             </span>
                           )}
                         </div>

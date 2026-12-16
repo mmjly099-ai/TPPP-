@@ -9,7 +9,7 @@
         "email": { "type": "string", "format": "email", "description": "User email address", "maxLength": 256 },
         "displayName": { "type": "string", "description": "User display name", "maxLength": 128 },
         "photoURL": { "type": "string", "description": "Profile picture URL", "maxLength": 1024 },
-        "role": { "type": "string", "description": "User system role", "enum": ["admin", "accountant", "cashier", "viewer"], "maxLength": 32 },
+        "role": { "type": "string", "description": "User system role", "enum": ["owner", "admin", "manager", "accountant", "cashier", "viewer"], "maxLength": 32 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -17,11 +17,14 @@
     },
     "StoreSession": {
       "title": "StoreSession",
-      "description": "Server-authorized store access session bound to Firebase Auth UID and RBAC role",
+      "description": "Dual-verified store access session bound to Firebase Auth UID, approved admin email, and equal owner role",
       "type": "object",
       "properties": {
         "uid": { "type": "string", "maxLength": 128 },
-        "role": { "type": "string", "enum": ["owner", "manager", "accountant", "cashier", "viewer"], "maxLength": 32 },
+        "role": { "type": "string", "enum": ["owner"], "maxLength": 32 },
+        "accountKey": { "type": "string", "enum": ["admin_1", "admin_2"], "maxLength": 32 },
+        "accountName": { "type": "string", "maxLength": 128 },
+        "accountEmail": { "type": "string", "format": "email", "maxLength": 256 },
         "deviceId": { "type": "string", "maxLength": 128 },
         "sessionProof": { "type": "string", "maxLength": 128 },
         "revoked": { "type": "boolean" },
@@ -29,7 +32,7 @@
         "expiresAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["uid", "role", "deviceId", "sessionProof", "revoked", "issuedAt", "expiresAt", "updatedAt"]
+      "required": ["uid", "role", "accountKey", "deviceId", "sessionProof", "revoked", "issuedAt", "expiresAt", "updatedAt"]
     },
     "StoreState": {
       "title": "StoreState",
@@ -45,6 +48,8 @@
         "totalChars": { "type": "integer" },
         "revision": { "type": "integer" },
         "baseRevision": { "type": "integer" },
+        "baseCheckpointRev": { "type": "integer" },
+        "deltaSeq": { "type": "integer" },
         "checksum": { "type": "string", "maxLength": 128 },
         "originDeviceId": { "type": "string", "maxLength": 128 },
         "deviceId": { "type": "string", "maxLength": 128 },
@@ -128,12 +133,33 @@
       "properties": {
         "id": { "type": "string", "maxLength": 128 },
         "userId": { "type": "string", "maxLength": 128 },
+        "accountKey": { "type": "string", "enum": ["admin_1", "admin_2"], "maxLength": 32 },
+        "actorName": { "type": "string", "maxLength": 128 },
         "action": { "type": "string", "maxLength": 64 },
         "entityType": { "type": "string", "maxLength": 64 },
         "details": { "type": "string", "maxLength": 1024 },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "userId", "action", "details", "createdAt"]
+    },
+    "StoreDelta": {
+      "title": "StoreDelta",
+      "description": "Compact incremental field-level mutation delta applied atop a verified base checkpoint",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "deviceId": { "type": "string", "maxLength": 128 },
+        "baseCheckpointRev": { "type": "integer" },
+        "deltaSeq": { "type": "integer" },
+        "revision": { "type": "integer" },
+        "payloadJson": { "type": "string", "maxLength": 650000 },
+        "checksum": { "type": "string", "maxLength": 128 },
+        "opsCount": { "type": "integer" },
+        "summary": { "type": "string", "maxLength": 512 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "deviceId", "baseCheckpointRev", "deltaSeq", "revision", "payloadJson", "checksum", "opsCount", "createdAt"]
     }
   },
   "firestore": {
@@ -164,6 +190,10 @@
     "/cloud_audit_logs/{logId}": {
       "schema": { "$ref": "#/entities/CloudAuditLog" },
       "description": "Immutable system activity logs recorded from cloud operations"
+    },
+    "/store_deltas/{deltaId}": {
+      "schema": { "$ref": "#/entities/StoreDelta" },
+      "description": "Compact incremental field-level deltas reducing Firestore write units"
     }
   }
 }

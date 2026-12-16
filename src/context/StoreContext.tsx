@@ -39,22 +39,54 @@ import {
   Permission,
   IdempotencyRecord,
   SyncStatusState,
-  SyncConflictRecord
+  SyncConflictRecord,
+  ReturnRecord,
+  ReturnRecordType,
+  PendingSyncOperation,
+  StoreDeltaOp,
+  AdminAccountKey,
+  DataFreshnessState
 } from '../types';
 import { exportToZip } from '../utils/dataExporter';
 import { getOrCreateCurrentDevice } from '../utils/deviceTracker';
-import { getAuthSession, getAuthHeaders, getActiveActorInfo } from '../utils/authSession';
+import {
+  getAuthSession,
+  getAuthHeaders,
+  getActiveActorInfo,
+  isValidAdminSession,
+  buildUserScopeKey,
+  getLocalCacheOwner,
+  setLocalCacheOwner,
+  setLastActiveUserScope
+} from '../utils/authSession';
 import {
   stampLocalMutations,
   mergeStoreStatesThreeWay,
-  resolveConflictInState
+  resolveConflictInState,
+  computeStoreDeltaOps,
+  applyDeltaOpsToState
 } from '../services/StoreSyncEngine';
+import {
+  enqueueDeltaOperations,
+  markOperationsStatus,
+  getUnsyncedOperations,
+  retryFailedOperations,
+  getQueueSummary,
+  subscribePendingQueue,
+  deterministicStringHash
+} from '../services/PendingSyncQueue';
 import { INITIAL_DATA } from '../data/initialData';
 import { useFirebase } from '../firebase/FirebaseContext';
+import {
+  isQuotaExceededError,
+  isFirestoreOfflineOrUnreachableError,
+  FIRESTORE_QUOTA_ERROR_MESSAGE_AR
+} from '../firebase/errors';
 import { DEFAULT_CHART_OF_ACCOUNTS } from '../data/defaultChartOfAccounts';
 import {
   roundCurrency,
   isJournalEntryBalanced,
+  isEntryActiveInLedger,
   assertFiscalPeriodOpen,
   checkIdempotency,
   resolveChartAccount,
@@ -90,6 +122,15 @@ export interface MarketingStats {
   bestChannel: { name: string; sales: number } | null;
 }
 
+export interface SafetyPreSnapshotInfo {
+  savedAt: string;
+  reason: string;
+  customersCount: number;
+  ordersCount: number;
+  journalEntriesCount: number;
+  checksum: string;
+}
+
 interface StoreContextType {
   data: TopStoreBackup;
   settings: Record<string, string>;
@@ -121,6 +162,10 @@ interface StoreContextType {
   fiscalYears: FiscalYear[];
   idempotencyRecords: IdempotencyRecord[];
   marketingStats: MarketingStats;
+  activeRole: AppRole;
+  activeAccountKey: AdminAccountKey | null;
+  activeAccountName: string | null;
+  canPerform: (permission: Permission) => boolean;
   
   // Notification system
   notification: { message: string; type: 'success' | 'warning' | 'error' } | null;
@@ -135,6 +180,8 @@ interface StoreContextType {
   totalCustomerDebts: number;
   totalReceivables: number;
   totalExpenses: number;
+  returns: ReturnRecord[];
+  totalReturns: number;
   
   // Operational Actions
   addCustomer: (customer: Omit<Customer, 'id' | 'createdAt'>) => Customer;
@@ -142,7 +189,7 @@ interface StoreContextType {
   deleteCustomer: (id: number) => void;
   
   addOrder: (
-    order: Omit<Order, 'id' | 'createdAt' | 'remainingAmount' | 'paidAmount' | 'totalAmount'>,
+    order: Omit<Order, 'id' | 'createdAt' | 'remainingAmount' | 'paidAmount' | 'totalAmount'> & { idempotencyKey?: string },
     initialPayment?: { amount: number; accountId: number; paymentMethod: string }
   ) => Order;
   updateOrder: (order: Order) => void;
@@ -164,6 +211,7 @@ interface StoreContextType {
     deliveryPaymentMethod?: 'cash_to_courier' | 'transfer_to_wallet';
     deliveryFee?: number;
     courierCustodyAmount?: number;
+    idempotencyKey?: string;
   }) => Payment;
   cancelPayment: (paymentId: number, reason?: string) => void;
   updatePayment: (
@@ -196,9 +244,22 @@ interface StoreContextType {
     description: string;
     notes?: string;
     campaignId?: number | null;
+    idempotencyKey?: string;
   }) => void;
   updateExpense: (id: number, data: Partial<Expense>) => void;
   deleteExpense: (id: number, options?: { deleteJournal?: boolean }) => void;
+
+  // Returns & Exchanges Engine (قسم الاسترجاع والاستبدال)
+  addReturn: (params: {
+    type: ReturnRecordType;
+    orderId: number;
+    amount: number;
+    accountId: number;
+    returnDate?: string;
+    reason: string;
+    notes?: string;
+  }) => ReturnRecord;
+  cancelReturn: (returnId: number, reason?: string) => void;
   
   // Automated & Manual Journal Entries Engine
   addJournalEntry: (entry: {
@@ -209,6 +270,7 @@ interface StoreContextType {
     sourceType?: JournalEntry['sourceType'];
     sourceId?: number | string | null;
     sourceNumber?: string | null;
+    idempotencyKey?: string;
   }) => JournalEntry;
   updateJournalEntry: (
     id: number,
@@ -431,7 +493,12 @@ interface StoreContextType {
   syncStatus: SyncStatusState;
   syncError: string | null;
   pendingSyncCount: number;
+  pendingOperations: PendingSyncOperation[];
+  retryFailedSyncOp: (opId?: string) => Promise<void>;
   hasInitializedFromCloud: boolean;
+  dataFreshnessState: DataFreshnessState;
+  lastConfirmedCloudSyncIso: string | null;
+  enterVerifiedDegradedMode: () => Promise<void>;
   syncConflicts: SyncConflictRecord[];
   resolveSyncConflict: (
     conflictId: string,
@@ -507,19 +574,22 @@ interface StoreContextType {
     entityType: string,
     description: string,
     entityId?: number | string | null,
-    extra?: Partial<AuditLog>
+    extra?: Partial<AuditLog>,
+    options?: { skipCloudSync?: boolean }
   ) => void;
 
   updateSetting: (key: string, value: string) => void;
   
-  clearAllData: () => void;
-  resetToBackup: () => void;
-  restoreCompleteInitialData: () => void;
-  purgeAllDataToEmpty: () => void;
-  importBackup: (jsonContent: string) => { success: boolean; message: string };
+  clearAllData: () => Promise<{ success: boolean; message: string }>;
+  resetToBackup: () => Promise<{ success: boolean; message: string }>;
+  restoreCompleteInitialData: () => Promise<{ success: boolean; message: string }>;
+  purgeAllDataToEmpty: () => Promise<{ success: boolean; message: string }>;
+  importBackup: (jsonContent: string) => Promise<{ success: boolean; message: string }>;
+  safetyPreSnapshotInfo: SafetyPreSnapshotInfo | null;
+  restoreSafetyPreSnapshot: () => Promise<{ success: boolean; message: string }>;
   exportBackupJson: () => string;
   downloadBackupFile: (customFilename?: string) => { filename: string; sizeKb: number; timestamp: string };
-  setRawStoreData: (newData: TopStoreBackup) => void;
+  setRawStoreData: (newData: TopStoreBackup) => Promise<{ success: boolean; message: string }>;
   
   processAssistantMessage: (text: string) => { reply: string; actionTaken?: string };
   addAssistantLog: (log: {
@@ -532,6 +602,7 @@ interface StoreContextType {
 }
 
 const STORAGE_KEY = 'top_store_app_data_v5_cloud';
+const SAFETY_SNAPSHOT_STORAGE_KEY = 'topstore_safety_pre_snapshot_v1';
 
 const StoreContext = createContext<StoreContextType | undefined>(undefined);
 
@@ -649,6 +720,24 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     return sanitizeAndReconcileJournalEntries(INITIAL_DATA);
   });
 
+  // Recoverable safety snapshot metadata (populated before purge / import)
+  const [safetyPreSnapshotInfo, setSafetyPreSnapshotInfo] = useState<SafetyPreSnapshotInfo | null>(() => {
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        const raw = localStorage.getItem(SAFETY_SNAPSHOT_STORAGE_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed?.info && parsed?.snapshot?.tables) {
+            return parsed.info as SafetyPreSnapshotInfo;
+          }
+        }
+      }
+    } catch {
+      // ignore corrupted snapshot metadata
+    }
+    return null;
+  });
+
   // Notification state
   const [notification, setNotification] = useState<{ message: string; type: 'success' | 'warning' | 'error' } | null>(null);
 
@@ -674,18 +763,18 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     afterData?: any;
     metadata?: Record<string, any>;
     createdAt?: string;
-    performedByOverride?: string;
   }): AuditLog => {
     const actor = getActiveActorInfo();
     auditSeqRef.current = (auditSeqRef.current + 1) % 1000;
     const nowIso = params.createdAt || new Date().toISOString();
     const numericId = Date.now() * 1000 + auditSeqRef.current;
-    const resolvedActor = params.performedByOverride
-      ? params.performedByOverride
-      : actor.actorRoleLabel;
     return {
       id: numericId,
-      performedBy: resolvedActor,
+      actorId: actor.actorId,
+      actorAccountKey: actor.actorAccountKey || undefined,
+      actorIdentifier: actor.actorIdentifier || undefined,
+      performedBy: actor.performedBy,
+      actorName: actor.actorName,
       actorRole: actor.actorRole,
       actorRoleLabel: actor.actorRoleLabel,
       deviceId: actor.deviceId,
@@ -712,24 +801,88 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   // Cloud Synchronization state
   const {
     currentUser: firebaseUser,
+    firebaseAuthenticated,
     sessionAuthorized,
     sessionRole,
+    sessionAccountKey,
+    sessionAccountName,
+    quotaExceeded,
+    cloudDbStatus,
+    resetQuotaCooldown,
     connectCloudWithPasswordSession,
     saveStoreToCloud,
+    saveStoreDeltaToCloud,
     loadStoreFromCloud,
     subscribeToCloudStore,
     recordSyncConflictInCloud
   } = useFirebase();
+  const activeScopeKey = useMemo(
+    () => buildUserScopeKey(firebaseUser?.uid, sessionRole || getAuthSession()?.role || 'viewer'),
+    [firebaseUser?.uid, sessionRole]
+  );
+
+  const resolveActiveAppRole = (): AppRole => {
+    const session = getAuthSession();
+    if (isValidAdminSession(session)) {
+      return 'owner';
+    }
+    return 'viewer';
+  };
+
+  const currentValidSession = isValidAdminSession(getAuthSession()) ? getAuthSession() : null;
+  const activeRole = resolveActiveAppRole();
+  const activeAccountKey: AdminAccountKey | null = currentValidSession?.accountKey || sessionAccountKey || null;
+  const activeAccountName: string | null = currentValidSession?.accountName || sessionAccountName || null;
+
+  const canPerform = (permission: Permission): boolean => {
+    return hasPermission(resolveActiveAppRole(), permission);
+  };
+
+  const getPermissionDeniedMessage = (actionLabel?: string): string => {
+    const role = resolveActiveAppRole();
+    return actionLabel
+      ? `صلاحياتك الحالية (${role}) لا تسمح بتنفيذ: ${actionLabel}`
+      : `صلاحياتك الحالية (${role}) لا تسمح بتنفيذ هذه العملية`;
+  };
+
+  const checkStorePermission = (permission: Permission, actionLabel?: string): boolean => {
+    const role = resolveActiveAppRole();
+    if (hasPermission(role, permission)) {
+      return true;
+    }
+    showNotification(getPermissionDeniedMessage(actionLabel), 'error');
+    return false;
+  };
+
+  const assertStorePermission = (permission: Permission, actionLabel?: string): void => {
+    const role = resolveActiveAppRole();
+    if (!hasPermission(role, permission)) {
+      const msg = getPermissionDeniedMessage(actionLabel);
+      showNotification(msg, 'error');
+      throw new Error(msg);
+    }
+  };
   const [isSyncing, setIsSyncing] = useState(false);
   const [hasInitializedFromCloud, setHasInitializedFromCloud] = useState(false);
+  const [dataFreshnessState, setDataFreshnessState] = useState<DataFreshnessState>(() =>
+    Number(data?.cloudRevision || 0) > 0 ? 'local_cached_unconfirmed' : 'empty_offline'
+  );
+  const [lastConfirmedCloudSyncIso, setLastConfirmedCloudSyncIso] = useState<string | null>(null);
   const [lastSyncTime, setLastSyncTime] = useState<string | null>(null);
   const [realtimeStatus, setRealtimeStatus] = useState<'connected' | 'connecting' | 'disconnected' | 'offline'>(
     typeof navigator !== 'undefined' && navigator.onLine === false ? 'offline' : 'disconnected'
   );
   const [syncStatus, setSyncStatus] = useState<SyncStatusState>(
-    typeof navigator !== 'undefined' && navigator.onLine === false ? 'offline' : 'connected'
+    typeof navigator !== 'undefined' && navigator.onLine === false
+      ? 'offline'
+      : quotaExceeded
+      ? 'quota_exceeded'
+      : 'connected'
   );
-  const [syncError, setSyncError] = useState<string | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(
+    quotaExceeded ? FIRESTORE_QUOTA_ERROR_MESSAGE_AR : null
+  );
+  const [pendingOperations, setPendingOperations] = useState<PendingSyncOperation[]>([]);
   const [pendingSyncCount, setPendingSyncCount] = useState<number>(() => {
     try {
       return Number(localStorage.getItem('topstore_pending_sync_v1') || 0);
@@ -740,7 +893,12 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [lastRealtimeEvent, setLastRealtimeEvent] = useState<{ table: string; eventType: string; time: string } | null>(null);
 
   const suppressCloudPushRef = React.useRef(false);
+  const skipCloudPushThisUpdateRef = React.useRef(false);
+  const lastCloudSyncedFingerprintRef = React.useRef<string>('');
+  const lastQuotaToastAtRef = React.useRef<number>(0);
   const lastAppliedCloudRevRef = React.useRef<number>(0);
+  const lastBaseCheckpointRevRef = React.useRef<number>(Number(data?.baseCheckpointRev || 0));
+  const lastDeltaSeqRef = React.useRef<number>(Number(data?.deltaSeq || 0));
   const baseSnapshotRef = React.useRef<TopStoreBackup | null>(null);
   const prevStampedSnapshotRef = React.useRef<TopStoreBackup | null>(data);
   const dataRef = React.useRef<TopStoreBackup>(data);
@@ -748,39 +906,683 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const inFlightCloudSyncRef = React.useRef<Promise<void> | null>(null);
   const pendingManifestRevRef = React.useRef<number>(0);
   const lastVisibilitySyncRef = React.useRef<number>(0);
+  const recentIdempotencyRef = React.useRef<Map<string, { ts: number; result: any }>>(new Map());
+  const applyCloudRef = React.useRef<(opts?: { allowSeedIfEmpty?: boolean }) => Promise<void>>(async () => {});
+  const subscribeCloudRef = React.useRef<typeof subscribeToCloudStore>(subscribeToCloudStore);
+  subscribeCloudRef.current = subscribeToCloudStore;
+  const activeScopeKeyRef = React.useRef<string>(activeScopeKey);
+  activeScopeKeyRef.current = activeScopeKey;
+
+  const writeSafeStoreToLocalStorage = React.useCallback((targetKey: string, snapshot: TopStoreBackup) => {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    try {
+      const raw = JSON.stringify(snapshot);
+      window.localStorage.setItem(targetKey, raw);
+    } catch {
+      // Strip redundant derived journalLines (~400 KB; rebuilt deterministically on load) if 5MB localStorage is tight
+      try {
+        const compact: TopStoreBackup = {
+          ...snapshot,
+          tables: {
+            ...snapshot.tables,
+            journalLines: []
+          }
+        };
+        window.localStorage.setItem(targetKey, JSON.stringify(compact));
+      } catch (innerErr) {
+        console.warn('Could not persist compacted data to localStorage:', innerErr);
+      }
+    }
+  }, []);
+
+  const getBusinessFingerprint = React.useCallback((state: TopStoreBackup | null | undefined): string => {
+    if (!state?.tables) return '';
+    try {
+      return JSON.stringify({
+        tables: state.tables,
+        syncTombstones: state.syncTombstones || [],
+        syncConflicts: state.syncConflicts || []
+      });
+    } catch {
+      return '';
+    }
+  }, []);
 
   useEffect(() => {
     dataRef.current = data;
   }, [data]);
 
-  const persistLocalMirror = React.useCallback((snapshot: TopStoreBackup, rev?: number) => {
+  // Subscribe to user-isolated PendingSyncQueue whenever scopeKey changes
+  useEffect(() => {
+    const unsub = subscribePendingQueue(activeScopeKey, (items) => {
+      setPendingOperations(items);
+      const summary = getQueueSummary(items);
+      setPendingSyncCount(summary.activePendingCount);
+      try {
+        localStorage.setItem('topstore_pending_sync_v1', String(summary.activePendingCount));
+      } catch {}
+    });
+    return unsub;
+  }, [activeScopeKey]);
+
+  // Multi-user UID isolation on the same device: never leak another UID's local draft cache
+  useEffect(() => {
+    if (!firebaseUser?.uid || !firebaseAuthenticated) return;
+    const prevOwner = getLocalCacheOwner();
+    const prevUid = prevOwner ? prevOwner.split(':')[0] : null;
+    if (prevUid && prevUid !== 'unauthenticated' && prevUid !== firebaseUser.uid) {
+      // Different Firebase user signed in on this device -> drop prior user's un-synced local cache before hydrating
+      try {
+        localStorage.removeItem(STORAGE_KEY);
+        localStorage.removeItem('topstore_pending_sync_v1');
+      } catch {}
+      setHasInitializedFromCloud(false);
+      lastAppliedCloudRevRef.current = 0;
+      lastBaseCheckpointRevRef.current = 0;
+      lastDeltaSeqRef.current = 0;
+      baseSnapshotRef.current = null;
+    }
+    setLocalCacheOwner(activeScopeKey);
+    setLastActiveUserScope(activeScopeKey);
+  }, [firebaseUser?.uid, firebaseAuthenticated, activeScopeKey]);
+
+  const enterVerifiedDegradedMode = React.useCallback(async (): Promise<void> => {
+    const currentLocal = dataRef.current;
+    const rev = Number(currentLocal?.cloudRevision || 0);
+    const isOfflineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
+
+    if (rev > 0) {
+      lastAppliedCloudRevRef.current = rev;
+      lastBaseCheckpointRevRef.current = Number(currentLocal?.baseCheckpointRev || 0);
+      lastDeltaSeqRef.current = Number(currentLocal?.deltaSeq || 0);
+      baseSnapshotRef.current = currentLocal;
+      prevStampedSnapshotRef.current = currentLocal;
+      if (getUnsyncedOperations(activeScopeKeyRef.current).length === 0) {
+        lastCloudSyncedFingerprintRef.current = getBusinessFingerprint(currentLocal);
+      }
+      setDataFreshnessState('local_cached_unconfirmed');
+      setSyncStatus(quotaExceeded ? 'quota_exceeded' : isOfflineNow ? 'offline' : 'error');
+      setHasInitializedFromCloud(true);
+      return;
+    }
+
+    // Cold browser during Firestore outage/quota: fall back cleanly to authenticated server mirror (/api/sync/pull)
     const authSess = getAuthSession();
-    if (!authSess?.token) return;
-    setTimeout(() => {
-      const activeSess = getAuthSession();
-      if (!activeSess?.token) return;
-      const dev = getOrCreateCurrentDevice();
-      void fetch('/api/sync/push', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...getAuthHeaders()
-        },
-        body: JSON.stringify({
-          data: snapshot,
-          device: dev,
-          cloudRevision: rev || snapshot.cloudRevision,
-          forceMirror: true
-        })
-      }).catch(() => {
-        // Offline mirror failure is non-fatal when Cloud Firestore is authoritative
-      });
-    }, 1200);
-  }, []);
+    if (authSess?.token && typeof fetch === 'function') {
+      try {
+        const currentDev = getOrCreateCurrentDevice();
+        const safeDevId = currentDev.deviceId.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 128);
+        const res = await fetch(`/api/sync/pull?deviceId=${encodeURIComponent(safeDevId)}`, {
+          headers: getAuthHeaders()
+        });
+        if (res.ok) {
+          const json = await res.json().catch(() => null);
+          if (json?.success && json.data?.tables) {
+            const cleaned = sanitizeAndReconcileJournalEntries(json.data);
+            suppressCloudPushRef.current = true;
+            prevStampedSnapshotRef.current = cleaned;
+            baseSnapshotRef.current = cleaned;
+            lastAppliedCloudRevRef.current = Number(cleaned.cloudRevision || 0);
+            lastBaseCheckpointRevRef.current = Number(cleaned.baseCheckpointRev || 0);
+            lastDeltaSeqRef.current = Number(cleaned.deltaSeq || 0);
+            lastCloudSyncedFingerprintRef.current = getBusinessFingerprint(cleaned);
+            setData(cleaned);
+            setTimeout(() => {
+              suppressCloudPushRef.current = false;
+            }, 300);
+            setDataFreshnessState('server_mirror_fallback');
+            if (json?.mirrorMeta?.staleWarningAr) {
+              setSyncError(String(json.mirrorMeta.staleWarningAr));
+            } else if (!json?.mirrorMeta?.isComplete) {
+              setSyncError('تنبيه: نسخة مرآة الخادم قد لا تحتوي على كافة الجداول — يرجى التحقق عند عودة Firestore.');
+            }
+            setSyncStatus(quotaExceeded ? 'quota_exceeded' : isOfflineNow ? 'offline' : 'error');
+            setHasInitializedFromCloud(true);
+            return;
+          }
+        }
+      } catch {
+        // Proceed to explicit empty_offline fallback without blocking user login
+      }
+    }
+
+    setDataFreshnessState('empty_offline');
+    setSyncStatus(quotaExceeded ? 'quota_exceeded' : isOfflineNow ? 'offline' : 'error');
+    setHasInitializedFromCloud(true);
+  }, [getBusinessFingerprint, quotaExceeded]);
+
+  // Enable local-first or server-mirror continuity whenever Firebase Auth succeeded during DB quota/offline/outage
+  useEffect(() => {
+    if (hasInitializedFromCloud) return;
+    if (!firebaseAuthenticated) return;
+    const isOfflineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
+    if (quotaExceeded || isOfflineNow || !sessionAuthorized || cloudDbStatus !== 'available') {
+      void enterVerifiedDegradedMode();
+    }
+  }, [firebaseAuthenticated, sessionAuthorized, quotaExceeded, cloudDbStatus, hasInitializedFromCloud, enterVerifiedDegradedMode]);
+
+  const persistLocalMirror = React.useCallback(
+    (
+      snapshot: TopStoreBackup,
+      rev?: number,
+      options?: { forceMirror?: boolean; actionGrant?: string }
+    ) => {
+      const authSess = getAuthSession();
+      if (!authSess?.token) return;
+      const useForceMirror = Boolean(options?.forceMirror) && authSess.role === 'owner';
+      const grant = options?.actionGrant;
+      const pushDelayMs = useForceMirror ? 0 : 1200;
+      setTimeout(() => {
+        const activeSess = getAuthSession();
+        if (!activeSess?.token) return;
+        const dev = getOrCreateCurrentDevice();
+        void fetch('/api/sync/push', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...getAuthHeaders(),
+            ...(grant ? { 'x-sensitive-grant': grant } : {})
+          },
+          body: JSON.stringify({
+            data: snapshot,
+            device: dev,
+            cloudRevision: rev || snapshot.cloudRevision,
+            forceMirror: useForceMirror,
+            ...(grant ? { actionGrant: grant } : {})
+          })
+        }).catch(() => {
+          // Offline mirror failure is non-fatal when Cloud Firestore is authoritative
+        });
+      }, pushDelayMs);
+    },
+    []
+  );
 
   const syncConflicts = useMemo(() => {
     return (data.syncConflicts || []).filter((c) => c.status === 'pending');
   }, [data.syncConflicts]);
+
+  const pushStateToCloudWithMerge = React.useCallback(
+    async (candidateState: TopStoreBackup, attempt: number = 0, options?: { force?: boolean }): Promise<void> => {
+      if (!firebaseUser || !sessionAuthorized) return;
+      if (sessionRole === 'viewer') return;
+      if (isPushingCloudRef.current && attempt === 0) return;
+
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        setSyncStatus('offline');
+        setRealtimeStatus('offline');
+        return;
+      }
+
+      if (!options?.force && quotaExceeded) {
+        setSyncStatus('quota_exceeded');
+        setSyncError(FIRESTORE_QUOTA_ERROR_MESSAGE_AR);
+        return;
+      }
+
+      const scope = activeScopeKeyRef.current;
+      const unsyncedBefore = getUnsyncedOperations(scope);
+      const candidateFp = getBusinessFingerprint(candidateState);
+      if (!options?.force && unsyncedBefore.length === 0 && candidateFp && candidateFp === lastCloudSyncedFingerprintRef.current) {
+        return;
+      }
+
+      const currentDev = getOrCreateCurrentDevice();
+      const safeDevId = currentDev.deviceId.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 128);
+
+      isPushingCloudRef.current = true;
+      setIsSyncing(true);
+      setSyncStatus('syncing');
+      setSyncError(null);
+
+      try {
+        const stamped = stampLocalMutations(prevStampedSnapshotRef.current, candidateState, safeDevId);
+        prevStampedSnapshotRef.current = stamped;
+
+        const saveRes = await saveStoreToCloud(
+          JSON.stringify(stamped),
+          'نقطة تحقق ذرية مكتملة (Checkpoint Compaction)',
+          {
+            customersCount: stamped.tables.customers?.length || 0,
+            ordersCount: stamped.tables.orders?.length || 0,
+            expensesCount: stamped.tables.expenses?.length || 0,
+            journalEntriesCount: stamped.tables.journalEntries?.length || 0
+          },
+          safeDevId,
+          {
+            expectedBaseRevision:
+              lastAppliedCloudRevRef.current > 0 ? lastAppliedCloudRevRef.current : undefined,
+            tombstonesCount: stamped.syncTombstones?.length || 0,
+            pendingConflictsCount: (stamped.syncConflicts || []).filter((c) => c.status === 'pending').length,
+            ignoreQuotaCooldown: Boolean(options?.force)
+          }
+        );
+
+        if (saveRes.ok && saveRes.revision) {
+          const committedState: TopStoreBackup = {
+            ...stamped,
+            cloudRevision: saveRes.revision,
+            baseCheckpointRev: saveRes.baseCheckpointRev || saveRes.revision,
+            deltaSeq: 0,
+            activeVersionId: saveRes.activeVersionId,
+            checksum: saveRes.checksum
+          };
+          baseSnapshotRef.current = committedState;
+          lastAppliedCloudRevRef.current = saveRes.revision;
+          lastBaseCheckpointRevRef.current = saveRes.baseCheckpointRev || saveRes.revision;
+          lastDeltaSeqRef.current = 0;
+          prevStampedSnapshotRef.current = committedState;
+          lastCloudSyncedFingerprintRef.current = getBusinessFingerprint(committedState);
+
+          const allActiveIds = getUnsyncedOperations(scope).map((o) => o.opId);
+          if (allActiveIds.length > 0) {
+            markOperationsStatus(scope, allActiveIds, 'synced');
+          }
+
+          skipCloudPushThisUpdateRef.current = true;
+          setData(committedState);
+          void persistLocalMirror(committedState, saveRes.revision);
+          const pendingCnt = (committedState.syncConflicts || []).filter((c) => c.status === 'pending').length;
+          setDataFreshnessState('live_cloud');
+          setLastConfirmedCloudSyncIso(new Date().toISOString());
+          setSyncStatus(pendingCnt > 0 ? 'conflict' : 'synced');
+          setLastSyncTime(new Date().toLocaleTimeString('ar-YE'));
+          setRealtimeStatus('connected');
+          return;
+        }
+
+        if (saveRes.status === 'conflict' && attempt < 2) {
+          const remoteRes = await loadStoreFromCloud();
+          if (remoteRes && (remoteRes.dataJson || remoteRes.parsedData)) {
+            let remoteBase = remoteRes.parsedData || JSON.parse(remoteRes.dataJson);
+            if (remoteRes.incrementalDeltaOps && remoteRes.incrementalDeltaOps.length > 0) {
+              remoteBase = applyDeltaOpsToState(remoteBase, remoteRes.incrementalDeltaOps);
+            }
+            const remoteCleaned = sanitizeAndReconcileJournalEntries({
+              ...remoteBase,
+              cloudRevision: remoteRes.revision,
+              baseCheckpointRev: remoteRes.baseCheckpointRev,
+              deltaSeq: remoteRes.deltaSeq,
+              activeVersionId: remoteRes.activeVersionId,
+              checksum: remoteRes.checksum
+            });
+            const mergeRes = mergeStoreStatesThreeWay(
+              baseSnapshotRef.current,
+              stamped,
+              remoteCleaned,
+              safeDevId
+            );
+            const nextMerged = sanitizeAndReconcileJournalEntries({
+              ...mergeRes.mergedState,
+              cloudRevision: remoteRes.revision,
+              baseCheckpointRev: remoteRes.baseCheckpointRev,
+              deltaSeq: remoteRes.deltaSeq,
+              checksum: remoteRes.checksum
+            });
+
+            baseSnapshotRef.current = remoteCleaned;
+            lastAppliedCloudRevRef.current = remoteRes.revision;
+            lastBaseCheckpointRevRef.current = Number(remoteRes.baseCheckpointRev || 0);
+            lastDeltaSeqRef.current = Number(remoteRes.deltaSeq || 0);
+            prevStampedSnapshotRef.current = nextMerged;
+
+            suppressCloudPushRef.current = true;
+            setData(nextMerged);
+            try {
+              localStorage.setItem(STORAGE_KEY, JSON.stringify(nextMerged));
+            } catch {}
+            setTimeout(() => {
+              suppressCloudPushRef.current = false;
+            }, 350);
+
+            if (mergeRes.newConflicts.length > 0) {
+              mergeRes.newConflicts.forEach((c) => void recordSyncConflictInCloud(c));
+              setSyncStatus('conflict');
+              setSyncError('يوجد تعارض بين تعديلات جهازين يحتاج إلى معالجة يدوية.');
+              showNotification('تم اكتشاف تعارض متزامن بين جهازين وتم حفظ النسختين بأمان.', 'warning');
+              return;
+            }
+
+            isPushingCloudRef.current = false;
+            await pushStateToCloudWithMerge(nextMerged, attempt + 1, options);
+            return;
+          }
+        }
+
+        if (saveRes.status === 'quota_exceeded') {
+          setSyncStatus('quota_exceeded');
+          setSyncError(saveRes.errorMessage || FIRESTORE_QUOTA_ERROR_MESSAGE_AR);
+          if (Date.now() - lastQuotaToastAtRef.current > 60_000) {
+            lastQuotaToastAtRef.current = Date.now();
+            showNotification(
+              'تم بلوغ حد الكتابة اليومي المجاني لـ Firestore — تغييراتك محفوظة في قائمة الانتظار المحلية.',
+              'warning'
+            );
+          }
+          return;
+        }
+
+        if (saveRes.status === 'offline') {
+          setSyncStatus('offline');
+          setRealtimeStatus('offline');
+          setSyncError(saveRes.errorMessage || 'لا يوجد اتصال بالإنترنت');
+          return;
+        }
+
+        const errMsg = saveRes.errorMessage || 'فشل الحفظ السحابي إلى Cloud Firestore';
+        const activeIds = getUnsyncedOperations(scope).map((o) => o.opId);
+        if (activeIds.length > 0) {
+          markOperationsStatus(scope, activeIds, 'failed', { lastError: errMsg, incrementRetry: true });
+        }
+        setSyncStatus('error');
+        setSyncError(errMsg);
+      } catch (err: any) {
+        if (isQuotaExceededError(err)) {
+          setSyncStatus('quota_exceeded');
+          setSyncError(FIRESTORE_QUOTA_ERROR_MESSAGE_AR);
+        } else {
+          const msg = err instanceof Error ? err.message : String(err);
+          const isOffline =
+            isFirestoreOfflineOrUnreachableError(err) ||
+            (typeof navigator !== 'undefined' && navigator.onLine === false);
+          if (isOffline) {
+            setSyncStatus('offline');
+            setRealtimeStatus('offline');
+            setSyncError('تعذر الوصول إلى خادم Cloud Firestore — تم حفظ العمليات محلياً');
+          } else {
+            const activeIds = getUnsyncedOperations(scope).map((o) => o.opId);
+            if (activeIds.length > 0) {
+              markOperationsStatus(scope, activeIds, 'failed', { lastError: msg, incrementRetry: true });
+            }
+            setSyncStatus('error');
+            setSyncError(msg);
+          }
+        }
+      } finally {
+        isPushingCloudRef.current = false;
+        setIsSyncing(false);
+      }
+    },
+    [
+      firebaseUser,
+      sessionAuthorized,
+      sessionRole,
+      quotaExceeded,
+      saveStoreToCloud,
+      loadStoreFromCloud,
+      persistLocalMirror,
+      recordSyncConflictInCloud,
+      getBusinessFingerprint
+    ]
+  );
+
+  // Gradual Local-First Pending Operations Queue Drainer (Delta Sync first -> Checkpoint Compaction only when needed)
+  const drainPendingQueue = React.useCallback(
+    async (options?: { force?: boolean; specificOpIds?: string[]; attempt?: number }): Promise<void> => {
+      const attempt = options?.attempt ?? 0;
+      if (!firebaseUser || !sessionAuthorized) return;
+      if (sessionRole === 'viewer') return;
+      if (isPushingCloudRef.current && attempt === 0) return;
+
+      const scope = activeScopeKeyRef.current;
+      let unsynced = getUnsyncedOperations(scope);
+      if (options?.specificOpIds && options.specificOpIds.length > 0) {
+        const filterSet = new Set(options.specificOpIds);
+        unsynced = unsynced.filter((op) => filterSet.has(op.opId));
+      }
+
+      if (unsynced.length === 0) {
+        return;
+      }
+
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        markOperationsStatus(
+          scope,
+          unsynced.map((o) => o.opId),
+          'saved_locally',
+          { lastError: 'بانتظار عودة الاتصال بالإنترنت' }
+        );
+        setSyncStatus('offline');
+        setRealtimeStatus('offline');
+        return;
+      }
+
+      if (!options?.force && quotaExceeded) {
+        markOperationsStatus(
+          scope,
+          unsynced.map((o) => o.opId),
+          'saved_locally',
+          { lastError: 'متوقف مؤقتاً بسبب استنفاد حصة الكتابة اليومية' }
+        );
+        setSyncStatus('quota_exceeded');
+        setSyncError(FIRESTORE_QUOTA_ERROR_MESSAGE_AR);
+        return;
+      }
+
+      // If no checkpoint exists on cloud yet or queue exceeds delta batch threshold, do a clean checkpoint write
+      if (!lastBaseCheckpointRevRef.current || lastBaseCheckpointRevRef.current <= 0 || unsynced.length > 25) {
+        await pushStateToCloudWithMerge(dataRef.current, 0, { force: options?.force });
+        return;
+      }
+
+      const batch = unsynced.slice(0, 20);
+      const batchIds = batch.map((op) => op.opId);
+      const currentDev = getOrCreateCurrentDevice();
+      const safeDevId = currentDev.deviceId.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 128);
+
+      isPushingCloudRef.current = true;
+      setIsSyncing(true);
+      setSyncStatus('syncing');
+      setSyncError(null);
+      markOperationsStatus(scope, batchIds, 'pending_sync');
+
+      try {
+        const opsPayload: StoreDeltaOp[] = batch.map((op) => ({
+          table: op.table,
+          tableLabel: op.tableLabel,
+          opType: op.opType,
+          recordId: op.recordId,
+          recordLabel: op.recordLabel,
+          changedFields: op.changedFields,
+          record: op.record,
+          timestamp: op.updatedAt
+        }));
+        const summary =
+          batch.length === 1
+            ? `${batch[0].tableLabel}: ${batch[0].recordLabel}`
+            : `مزامنة تفاضلية (${batch.length} عمليات)`;
+
+        const deltaRes = await saveStoreDeltaToCloud(
+          JSON.stringify(opsPayload),
+          opsPayload.length,
+          summary,
+          safeDevId,
+          {
+            expectedBaseRevision: lastAppliedCloudRevRef.current || undefined,
+            baseCheckpointRev: lastBaseCheckpointRevRef.current || undefined,
+            ignoreQuotaCooldown: Boolean(options?.force)
+          }
+        );
+
+        if (deltaRes.ok && deltaRes.revision) {
+          markOperationsStatus(scope, batchIds, 'synced');
+          lastAppliedCloudRevRef.current = deltaRes.revision;
+          if (deltaRes.baseCheckpointRev) lastBaseCheckpointRevRef.current = deltaRes.baseCheckpointRev;
+          if (deltaRes.deltaSeq !== undefined) lastDeltaSeqRef.current = deltaRes.deltaSeq;
+
+          const updatedState: TopStoreBackup = {
+            ...dataRef.current,
+            cloudRevision: deltaRes.revision,
+            baseCheckpointRev: deltaRes.baseCheckpointRev ?? dataRef.current.baseCheckpointRev,
+            deltaSeq: deltaRes.deltaSeq ?? dataRef.current.deltaSeq
+          };
+          baseSnapshotRef.current = updatedState;
+          prevStampedSnapshotRef.current = updatedState;
+          skipCloudPushThisUpdateRef.current = true;
+          setData(updatedState);
+          void persistLocalMirror(updatedState, deltaRes.revision);
+
+          const remaining = getUnsyncedOperations(scope);
+          if (remaining.length > 0) {
+            isPushingCloudRef.current = false;
+            setTimeout(() => {
+              void drainPendingQueue({ force: options?.force });
+            }, 350);
+            return;
+          }
+
+          lastCloudSyncedFingerprintRef.current = getBusinessFingerprint(updatedState);
+          setDataFreshnessState('live_cloud');
+          setLastConfirmedCloudSyncIso(new Date().toISOString());
+          setSyncStatus('synced');
+          setLastSyncTime(new Date().toLocaleTimeString('ar-YE'));
+          setRealtimeStatus('connected');
+          return;
+        }
+
+        if (deltaRes.status === 'needs_checkpoint') {
+          isPushingCloudRef.current = false;
+          await pushStateToCloudWithMerge(dataRef.current, 0, { force: options?.force });
+          return;
+        }
+
+        if (deltaRes.status === 'conflict' && attempt < 2) {
+          markOperationsStatus(scope, batchIds, 'saved_locally');
+          const remoteRes = await loadStoreFromCloud();
+          if (remoteRes) {
+            let remoteState: TopStoreBackup;
+            if (remoteRes.incrementalDeltaOps && !remoteRes.dataJson && baseSnapshotRef.current) {
+              remoteState = sanitizeAndReconcileJournalEntries({
+                ...applyDeltaOpsToState(baseSnapshotRef.current, remoteRes.incrementalDeltaOps),
+                cloudRevision: remoteRes.revision,
+                baseCheckpointRev: remoteRes.baseCheckpointRev,
+                deltaSeq: remoteRes.deltaSeq,
+                checksum: remoteRes.checksum
+              });
+            } else {
+              let parsedRemote = remoteRes.parsedData || JSON.parse(remoteRes.dataJson);
+              if (remoteRes.incrementalDeltaOps && remoteRes.incrementalDeltaOps.length > 0) {
+                parsedRemote = applyDeltaOpsToState(parsedRemote, remoteRes.incrementalDeltaOps);
+              }
+              remoteState = sanitizeAndReconcileJournalEntries({
+                ...parsedRemote,
+                cloudRevision: remoteRes.revision,
+                baseCheckpointRev: remoteRes.baseCheckpointRev,
+                deltaSeq: remoteRes.deltaSeq,
+                activeVersionId: remoteRes.activeVersionId,
+                checksum: remoteRes.checksum
+              });
+            }
+
+            const mergeRes = mergeStoreStatesThreeWay(
+              baseSnapshotRef.current,
+              dataRef.current,
+              remoteState,
+              safeDevId
+            );
+            const nextMerged = sanitizeAndReconcileJournalEntries({
+              ...mergeRes.mergedState,
+              cloudRevision: remoteRes.revision,
+              baseCheckpointRev: remoteRes.baseCheckpointRev,
+              deltaSeq: remoteRes.deltaSeq,
+              checksum: remoteRes.checksum
+            });
+
+            baseSnapshotRef.current = remoteState;
+            lastAppliedCloudRevRef.current = remoteRes.revision;
+            lastBaseCheckpointRevRef.current = Number(remoteRes.baseCheckpointRev || 0);
+            lastDeltaSeqRef.current = Number(remoteRes.deltaSeq || 0);
+            prevStampedSnapshotRef.current = nextMerged;
+
+            suppressCloudPushRef.current = true;
+            setData(nextMerged);
+            try {
+              localStorage.setItem(STORAGE_KEY, JSON.stringify(nextMerged));
+            } catch {}
+            setTimeout(() => {
+              suppressCloudPushRef.current = false;
+            }, 350);
+
+            if (mergeRes.newConflicts.length > 0) {
+              mergeRes.newConflicts.forEach((c) => void recordSyncConflictInCloud(c));
+              setSyncStatus('conflict');
+              showNotification('تم اكتشاف تعارض متزامن بين جهازين وتم حفظ النسختين بأمان.', 'warning');
+              return;
+            }
+
+            isPushingCloudRef.current = false;
+            await drainPendingQueue({ force: options?.force, attempt: attempt + 1 });
+            return;
+          }
+        }
+
+        if (deltaRes.status === 'quota_exceeded') {
+          markOperationsStatus(scope, batchIds, 'saved_locally', {
+            lastError: deltaRes.errorMessage || FIRESTORE_QUOTA_ERROR_MESSAGE_AR
+          });
+          setSyncStatus('quota_exceeded');
+          setSyncError(deltaRes.errorMessage || FIRESTORE_QUOTA_ERROR_MESSAGE_AR);
+          if (Date.now() - lastQuotaToastAtRef.current > 60_000) {
+            lastQuotaToastAtRef.current = Date.now();
+            showNotification(
+              'تم بلوغ حد الكتابة اليومي المجاني لـ Firestore — تغييراتك محفوظة في قائمة الانتظار المحلية.',
+              'warning'
+            );
+          }
+          return;
+        }
+
+        if (deltaRes.status === 'offline') {
+          markOperationsStatus(scope, batchIds, 'saved_locally', {
+            lastError: 'بانتظار عودة الاتصال بالإنترنت'
+          });
+          setSyncStatus('offline');
+          setRealtimeStatus('offline');
+          setSyncError(deltaRes.errorMessage || 'لا يوجد اتصال بالإنترنت');
+          return;
+        }
+
+        markOperationsStatus(scope, batchIds, 'failed', {
+          lastError: deltaRes.errorMessage || 'تعذر المزامنة التفاضلية',
+          incrementRetry: true
+        });
+        setSyncStatus('error');
+        setSyncError(deltaRes.errorMessage || 'فشل الحفظ التفاضلي إلى Cloud Firestore');
+      } finally {
+        isPushingCloudRef.current = false;
+        setIsSyncing(false);
+      }
+    },
+    [
+      firebaseUser,
+      sessionAuthorized,
+      sessionRole,
+      quotaExceeded,
+      saveStoreDeltaToCloud,
+      loadStoreFromCloud,
+      pushStateToCloudWithMerge,
+      persistLocalMirror,
+      recordSyncConflictInCloud,
+      getBusinessFingerprint
+    ]
+  );
+
+  const retryFailedSyncOp = React.useCallback(
+    async (opId?: string) => {
+      const scope = activeScopeKeyRef.current;
+      resetQuotaCooldown();
+      if (opId) {
+        markOperationsStatus(scope, [opId], 'pending_sync', { lastError: null });
+      } else {
+        retryFailedOperations(scope);
+      }
+      if ((!firebaseUser || !sessionAuthorized) && getAuthSession()?.firebaseProof) {
+        await connectCloudWithPasswordSession();
+      }
+      await drainPendingQueue({ force: true, specificOpIds: opId ? [opId] : undefined });
+    },
+    [resetQuotaCooldown, firebaseUser, sessionAuthorized, connectCloudWithPasswordSession, drainPendingQueue]
+  );
 
   const applyAndReconcileCloud = React.useCallback(
     async (options?: { allowSeedIfEmpty?: boolean }) => {
@@ -798,6 +1600,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const run = async () => {
         const currentDev = getOrCreateCurrentDevice();
         const safeDevId = currentDev.deviceId.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 128);
+        const scope = activeScopeKeyRef.current;
         setIsSyncing(true);
         setSyncStatus('loading');
         setSyncError(null);
@@ -806,15 +1609,17 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           const localCurrent = dataRef.current;
           const localRev = Number(localCurrent?.cloudRevision || 0);
           const localHasVerifiedCloudBase = localRev > 0;
-          const hasOfflinePending =
-            localHasVerifiedCloudBase &&
-            (pendingSyncCount > 0 ||
-              (typeof localStorage !== 'undefined' &&
-                Number(localStorage.getItem('topstore_pending_sync_v1') || 0) > 0));
+          const localUnsynced = getUnsyncedOperations(scope);
+          const hasOfflinePending = localHasVerifiedCloudBase && localUnsynced.length > 0;
 
           const knownCache =
             localHasVerifiedCloudBase && !hasOfflinePending && localCurrent?.checksum && localCurrent?.tables?.customers
-              ? { revision: localRev, checksum: localCurrent.checksum }
+              ? {
+                  revision: localRev,
+                  checksum: localCurrent.checksum,
+                  baseCheckpointRev: localCurrent.baseCheckpointRev,
+                  deltaSeq: localCurrent.deltaSeq
+                }
               : undefined;
 
           const cloudRes = await loadStoreFromCloud(knownCache);
@@ -846,82 +1651,17 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             return;
           }
 
-          // Fast path: local verified cache matches Cloud Firestore revision + checksum!
+          // Fast path: local verified cache matches Cloud Firestore checkpoint + deltaSeq (0 shard reads, 0 writes!)
           if (cloudRes.notModified) {
-            let hasRescuedDelta = false;
-            try {
-              const rescuedRaw = typeof localStorage !== 'undefined' ? localStorage.getItem(RESCUE_V4_KEY) : null;
-              if (rescuedRaw) {
-                const rescuedDelta = JSON.parse(rescuedRaw);
-                const cloudCutoff = cloudRes.updatedAtIso || CLOUD_FLOOR_ISO;
-                const updatedTables: any = { ...localCurrent.tables };
-                for (const tKey of RESCUABLE_TABLES) {
-                  const deltaRows = Array.isArray(rescuedDelta?.[tKey]) ? rescuedDelta[tKey] : [];
-                  if (deltaRows.length === 0) continue;
-                  const existingRows = Array.isArray(updatedTables[tKey]) ? updatedTables[tKey] : [];
-                  const existingIds = new Set(existingRows.map((r: any) => String(r?.id)));
-                  const toAppend = deltaRows.filter((r: any) => {
-                    const ts = String(r?._updatedAt || r?.updatedAt || r?.createdAt || '');
-                    return r?.id !== undefined && !existingIds.has(String(r.id)) && ts > cloudCutoff;
-                  });
-                  if (toAppend.length > 0) {
-                    updatedTables[tKey] = [...toAppend, ...existingRows];
-                    hasRescuedDelta = true;
-                  }
-                }
-                if (!hasRescuedDelta) {
-                  localStorage.removeItem(RESCUE_V4_KEY);
-                } else {
-                  const rescuedState = sanitizeAndReconcileJournalEntries({
-                    ...localCurrent,
-                    tables: updatedTables
-                  });
-                  baseSnapshotRef.current = localCurrent;
-                  lastAppliedCloudRevRef.current = cloudRes.revision;
-                  prevStampedSnapshotRef.current = rescuedState;
-                  suppressCloudPushRef.current = true;
-                  setData(rescuedState);
-                  const repushRes = await saveStoreToCloud(
-                    JSON.stringify(rescuedState),
-                    'دمج ومزامنة سجلات محلية أحدث',
-                    {
-                      customersCount: rescuedState.tables.customers?.length || 0,
-                      ordersCount: rescuedState.tables.orders?.length || 0,
-                      expensesCount: rescuedState.tables.expenses?.length || 0,
-                      journalEntriesCount: rescuedState.tables.journalEntries?.length || 0
-                    },
-                    safeDevId,
-                    {
-                      expectedBaseRevision: cloudRes.revision,
-                      tombstonesCount: rescuedState.syncTombstones?.length || 0,
-                      pendingConflictsCount: (rescuedState.syncConflicts || []).filter((c) => c.status === 'pending').length
-                    }
-                  );
-                  if (repushRes.ok && repushRes.revision) {
-                    baseSnapshotRef.current = { ...rescuedState, cloudRevision: repushRes.revision, checksum: repushRes.checksum };
-                    lastAppliedCloudRevRef.current = repushRes.revision;
-                    localStorage.removeItem(RESCUE_V4_KEY);
-                    showNotification('تم استرجاع ومزامنة السجلات المحلية الأحدث ودمجها مع السحابة بأمان.', 'success');
-                  }
-                  setHasInitializedFromCloud(true);
-                  setRealtimeStatus('connected');
-                  setSyncStatus(repushRes.ok ? 'synced' : 'error');
-                  setLastSyncTime(new Date().toLocaleTimeString('ar-YE'));
-                  return;
-                }
-              }
-            } catch {
-              // Ignore rescue parse issues
-            }
-
             baseSnapshotRef.current = localCurrent;
             lastAppliedCloudRevRef.current = cloudRes.revision;
+            lastBaseCheckpointRevRef.current = Number(cloudRes.baseCheckpointRev || localCurrent.baseCheckpointRev || 0);
+            lastDeltaSeqRef.current = Number(cloudRes.deltaSeq || localCurrent.deltaSeq || 0);
             prevStampedSnapshotRef.current = localCurrent;
-            setPendingSyncCount(0);
-            try {
-              localStorage.setItem('topstore_pending_sync_v1', '0');
-            } catch {}
+            lastCloudSyncedFingerprintRef.current = getBusinessFingerprint(localCurrent);
             const pendingCnt = (localCurrent.syncConflicts || []).filter((c) => c.status === 'pending').length;
+            setDataFreshnessState('live_cloud');
+            setLastConfirmedCloudSyncIso(new Date().toISOString());
             setSyncStatus(pendingCnt > 0 ? 'conflict' : 'synced');
             setLastSyncTime(new Date().toLocaleTimeString('ar-YE'));
             setHasInitializedFromCloud(true);
@@ -934,20 +1674,59 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             return;
           }
 
+          // Incremental Delta Pull Path: apply tiny store_deltas on top of verified local cache (0 shard reads!)
+          if (cloudRes.incrementalDeltaOps && !cloudRes.dataJson && !cloudRes.parsedData) {
+            const deltaApplied = sanitizeAndReconcileJournalEntries({
+              ...applyDeltaOpsToState(localCurrent, cloudRes.incrementalDeltaOps),
+              cloudRevision: cloudRes.revision,
+              baseCheckpointRev: cloudRes.baseCheckpointRev,
+              deltaSeq: cloudRes.deltaSeq,
+              activeVersionId: cloudRes.activeVersionId,
+              checksum: cloudRes.checksum
+            });
+            baseSnapshotRef.current = deltaApplied;
+            lastAppliedCloudRevRef.current = cloudRes.revision;
+            lastBaseCheckpointRevRef.current = Number(cloudRes.baseCheckpointRev || 0);
+            lastDeltaSeqRef.current = Number(cloudRes.deltaSeq || 0);
+            prevStampedSnapshotRef.current = deltaApplied;
+            lastCloudSyncedFingerprintRef.current = getBusinessFingerprint(deltaApplied);
+
+            suppressCloudPushRef.current = true;
+            setData(deltaApplied);
+            persistLocalMirror(deltaApplied, cloudRes.revision);
+            setDataFreshnessState('live_cloud');
+            setLastConfirmedCloudSyncIso(new Date().toISOString());
+            setHasInitializedFromCloud(true);
+            setRealtimeStatus('connected');
+            setSyncStatus('synced');
+            setLastSyncTime(new Date().toLocaleTimeString('ar-YE'));
+            setLastRealtimeEvent({
+              table: 'store_deltas',
+              eventType: `DELTA_PULL (${cloudRes.incrementalDeltaOps.length})`,
+              time: new Date().toLocaleTimeString('ar-YE')
+            });
+            return;
+          }
+
           if (!cloudRes.dataJson && !cloudRes.parsedData) {
             setHasInitializedFromCloud(true);
             setSyncStatus('connected');
             return;
           }
 
-          const parsed = cloudRes.parsedData || JSON.parse(cloudRes.dataJson);
+          let parsed = cloudRes.parsedData || JSON.parse(cloudRes.dataJson);
           if (!parsed || !parsed.tables) {
             throw new Error('البيانات المستلمة من Cloud Firestore غير صالحة.');
+          }
+          if (cloudRes.incrementalDeltaOps && cloudRes.incrementalDeltaOps.length > 0) {
+            parsed = applyDeltaOpsToState(parsed, cloudRes.incrementalDeltaOps);
           }
 
           const cloudCleaned = sanitizeAndReconcileJournalEntries({
             ...parsed,
             cloudRevision: cloudRes.revision,
+            baseCheckpointRev: cloudRes.baseCheckpointRev || cloudRes.revision,
+            deltaSeq: cloudRes.deltaSeq || 0,
             activeVersionId: cloudRes.activeVersionId,
             checksum: cloudRes.checksum
           });
@@ -960,9 +1739,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           let rescuedAnyDelta = false;
 
           if (!localHasVerifiedCloudBase || (isFirstCloudLoad && !hasOfflinePending)) {
-            // Pure Cloud-First bootstrap: Cloud Firestore is Single Source of Truth!
             nextState = cloudCleaned;
           } else if (baseSnapshotRef.current || hasOfflinePending) {
+            // Re-apply pending queue ops or 3-way merge without losing any offline work
             const mergeRes = mergeStoreStatesThreeWay(
               baseSnapshotRef.current || { ...cloudCleaned, cloudRevision: localCurrent.cloudRevision },
               localCurrent,
@@ -972,11 +1751,13 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             nextState = sanitizeAndReconcileJournalEntries({
               ...mergeRes.mergedState,
               cloudRevision: cloudRes.revision,
+              baseCheckpointRev: cloudRes.baseCheckpointRev || cloudRes.revision,
+              deltaSeq: cloudRes.deltaSeq || 0,
               activeVersionId: cloudRes.activeVersionId,
               checksum: cloudRes.checksum
             });
             detectedConflicts = mergeRes.newConflicts;
-            needsCloudRepush = mergeRes.hadLocalAdditionsOrEdits && detectedConflicts.length === 0;
+            needsCloudRepush = (mergeRes.hadLocalAdditionsOrEdits || hasOfflinePending) && detectedConflicts.length === 0;
           }
 
           // Non-destructively merge any rescued post-cloud local records (from v4 cache) if strictly newer than cloud
@@ -1010,73 +1791,94 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
                 localStorage.removeItem(RESCUE_V4_KEY);
               }
             }
-          } catch {
-            // Ignore malformed rescue payload
-          }
+          } catch {}
 
           baseSnapshotRef.current = cloudCleaned;
           lastAppliedCloudRevRef.current = cloudRes.revision;
+          lastBaseCheckpointRevRef.current = Number(cloudRes.baseCheckpointRev || cloudRes.revision || 0);
+          lastDeltaSeqRef.current = Number(cloudRes.deltaSeq || 0);
           prevStampedSnapshotRef.current = nextState;
+          if (!needsCloudRepush && detectedConflicts.length === 0) {
+            lastCloudSyncedFingerprintRef.current = getBusinessFingerprint(nextState);
+          }
 
           suppressCloudPushRef.current = true;
           setData(nextState);
           persistLocalMirror(nextState, cloudRes.revision);
 
           if (detectedConflicts.length > 0) {
-            detectedConflicts.forEach((c) => {
-              void recordSyncConflictInCloud(c);
-            });
+            detectedConflicts.forEach((c) => void recordSyncConflictInCloud(c));
             setSyncStatus('conflict');
             showNotification(
               `تم اكتشاف ${detectedConflicts.length} تعارض أثناء دمج تعديلات جهازين. يرجى مراجعته في شاشة المزامنة.`,
               'warning'
             );
-          } else if (needsCloudRepush) {
-            const repushRes = await saveStoreToCloud(
-              JSON.stringify(nextState),
-              'دمج ومزامنة تعديلات متزامنة عبر 3-Way Merge',
-              {
-                customersCount: nextState.tables.customers?.length || 0,
-                ordersCount: nextState.tables.orders?.length || 0,
-                expensesCount: nextState.tables.expenses?.length || 0,
-                journalEntriesCount: nextState.tables.journalEntries?.length || 0
-              },
-              safeDevId,
-              {
-                expectedBaseRevision: cloudRes.revision,
-                tombstonesCount: nextState.syncTombstones?.length || 0,
-                pendingConflictsCount: (nextState.syncConflicts || []).filter((c) => c.status === 'pending').length
-              }
-            );
-            if (repushRes.ok && repushRes.revision) {
-              baseSnapshotRef.current = { ...nextState, cloudRevision: repushRes.revision, checksum: repushRes.checksum };
-              lastAppliedCloudRevRef.current = repushRes.revision;
-              setPendingSyncCount(0);
-              try {
-                localStorage.setItem('topstore_pending_sync_v1', '0');
-                if (rescuedAnyDelta) localStorage.removeItem(RESCUE_V4_KEY);
-              } catch {}
-              setSyncStatus('synced');
-              setLastSyncTime(new Date().toLocaleTimeString('ar-YE'));
-              if (rescuedAnyDelta) {
-                showNotification('تم استرجاع ومزامنة السجلات المحلية الأحدث ودمجها مع السحابة بأمان.', 'success');
-              }
-            } else if (repushRes.status === 'offline') {
-              setSyncStatus('offline');
+          } else if (needsCloudRepush && !quotaExceeded && sessionRole !== 'viewer') {
+            if (localUnsynced.length > 0 && !rescuedAnyDelta && localUnsynced.length <= 25) {
+              setTimeout(() => {
+                void drainPendingQueue();
+              }, 200);
             } else {
-              setSyncStatus('error');
-              setSyncError(repushRes.errorMessage || 'تعذر حفظ التعديلات المدمجة');
+              const repushRes = await saveStoreToCloud(
+                JSON.stringify(nextState),
+                'دمج ومزامنة تعديلات متزامنة عبر 3-Way Merge',
+                {
+                  customersCount: nextState.tables.customers?.length || 0,
+                  ordersCount: nextState.tables.orders?.length || 0,
+                  expensesCount: nextState.tables.expenses?.length || 0,
+                  journalEntriesCount: nextState.tables.journalEntries?.length || 0
+                },
+                safeDevId,
+                {
+                  expectedBaseRevision: cloudRes.revision,
+                  tombstonesCount: nextState.syncTombstones?.length || 0,
+                  pendingConflictsCount: (nextState.syncConflicts || []).filter((c) => c.status === 'pending').length
+                }
+              );
+              if (repushRes.ok && repushRes.revision) {
+                const syncedMerged: TopStoreBackup = {
+                  ...nextState,
+                  cloudRevision: repushRes.revision,
+                  baseCheckpointRev: repushRes.baseCheckpointRev || repushRes.revision,
+                  deltaSeq: 0,
+                  checksum: repushRes.checksum
+                };
+                baseSnapshotRef.current = syncedMerged;
+                lastAppliedCloudRevRef.current = repushRes.revision;
+                lastBaseCheckpointRevRef.current = repushRes.baseCheckpointRev || repushRes.revision;
+                lastDeltaSeqRef.current = 0;
+                lastCloudSyncedFingerprintRef.current = getBusinessFingerprint(syncedMerged);
+                if (localUnsynced.length > 0) {
+                  markOperationsStatus(scope, localUnsynced.map((o) => o.opId), 'synced');
+                }
+                if (rescuedAnyDelta) {
+                  try {
+                    localStorage.removeItem(RESCUE_V4_KEY);
+                  } catch {}
+                  showNotification('تم استرجاع ومزامنة السجلات المحلية الأحدث ودمجها مع السحابة بأمان.', 'success');
+                }
+                setSyncStatus('synced');
+                setLastSyncTime(new Date().toLocaleTimeString('ar-YE'));
+              } else if (repushRes.status === 'quota_exceeded') {
+                setSyncStatus('quota_exceeded');
+                setSyncError(repushRes.errorMessage || FIRESTORE_QUOTA_ERROR_MESSAGE_AR);
+              } else if (repushRes.status === 'offline') {
+                setSyncStatus('offline');
+              } else {
+                setSyncStatus('error');
+                setSyncError(repushRes.errorMessage || 'تعذر حفظ التعديلات المدمجة');
+              }
             }
           } else {
-            setPendingSyncCount(0);
-            try {
-              localStorage.setItem('topstore_pending_sync_v1', '0');
-            } catch {}
             const pendingCnt = (nextState.syncConflicts || []).filter((c) => c.status === 'pending').length;
-            setSyncStatus(pendingCnt > 0 ? 'conflict' : 'synced');
+            setSyncStatus(
+              quotaExceeded ? 'quota_exceeded' : pendingCnt > 0 ? 'conflict' : 'synced'
+            );
             setLastSyncTime(new Date().toLocaleTimeString('ar-YE'));
           }
 
+          setDataFreshnessState('live_cloud');
+          setLastConfirmedCloudSyncIso(new Date().toISOString());
           setHasInitializedFromCloud(true);
           setRealtimeStatus('connected');
           setLastRealtimeEvent({
@@ -1085,14 +1887,25 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             time: new Date().toLocaleTimeString('ar-YE')
           });
         } catch (err: any) {
-          const msg = err instanceof Error ? err.message : String(err);
-          const isOffline =
-            msg.includes('offline') ||
-            msg.includes('network') ||
-            (typeof navigator !== 'undefined' && navigator.onLine === false);
-          setSyncError(msg);
-          setSyncStatus(isOffline ? 'offline' : 'error');
-          setRealtimeStatus(isOffline ? 'offline' : 'disconnected');
+          if (isQuotaExceededError(err)) {
+            setSyncStatus('quota_exceeded');
+            setSyncError(FIRESTORE_QUOTA_ERROR_MESSAGE_AR);
+            setRealtimeStatus('disconnected');
+            await enterVerifiedDegradedMode();
+          } else {
+            const msg = err instanceof Error ? err.message : String(err);
+            const isOffline =
+              isFirestoreOfflineOrUnreachableError(err) ||
+              (typeof navigator !== 'undefined' && navigator.onLine === false);
+            setSyncError(
+              isOffline
+                ? 'تعذر الوصول إلى خادم Cloud Firestore حالياً — العمل مستمر عبر البيانات المحلية'
+                : msg
+            );
+            setSyncStatus(isOffline ? 'offline' : 'error');
+            setRealtimeStatus(isOffline ? 'offline' : 'disconnected');
+            await enterVerifiedDegradedMode();
+          }
         } finally {
           setIsSyncing(false);
           setTimeout(() => {
@@ -1115,153 +1928,15 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     [
       firebaseUser,
       sessionAuthorized,
+      sessionRole,
+      quotaExceeded,
       loadStoreFromCloud,
       saveStoreToCloud,
+      drainPendingQueue,
       recordSyncConflictInCloud,
       persistLocalMirror,
       hasInitializedFromCloud,
-      pendingSyncCount
-    ]
-  );
-
-  const pushStateToCloudWithMerge = React.useCallback(
-    async (candidateState: TopStoreBackup, attempt: number = 0): Promise<void> => {
-      if (!firebaseUser || !sessionAuthorized) return;
-      if (sessionRole === 'viewer') return;
-      if (isPushingCloudRef.current && attempt === 0) return;
-
-      const currentDev = getOrCreateCurrentDevice();
-      const safeDevId = currentDev.deviceId.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 128);
-
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-        setSyncStatus('offline');
-        setRealtimeStatus('offline');
-        return;
-      }
-
-      isPushingCloudRef.current = true;
-      setIsSyncing(true);
-      setSyncStatus('syncing');
-      setSyncError(null);
-
-      try {
-        const stamped = stampLocalMutations(prevStampedSnapshotRef.current, candidateState, safeDevId);
-        prevStampedSnapshotRef.current = stamped;
-
-        const saveRes = await saveStoreToCloud(
-          JSON.stringify(stamped),
-          'مزامنة تلقائية ذرية عبر 3-Way Sync',
-          {
-            customersCount: stamped.tables.customers?.length || 0,
-            ordersCount: stamped.tables.orders?.length || 0,
-            expensesCount: stamped.tables.expenses?.length || 0,
-            journalEntriesCount: stamped.tables.journalEntries?.length || 0
-          },
-          safeDevId,
-          {
-            expectedBaseRevision:
-              lastAppliedCloudRevRef.current > 0 ? lastAppliedCloudRevRef.current : undefined,
-            tombstonesCount: stamped.syncTombstones?.length || 0,
-            pendingConflictsCount: (stamped.syncConflicts || []).filter((c) => c.status === 'pending').length
-          }
-        );
-
-        if (saveRes.ok && saveRes.revision) {
-          const committedState: TopStoreBackup = {
-            ...stamped,
-            cloudRevision: saveRes.revision,
-            activeVersionId: saveRes.activeVersionId,
-            checksum: saveRes.checksum
-          };
-          baseSnapshotRef.current = committedState;
-          lastAppliedCloudRevRef.current = saveRes.revision;
-          prevStampedSnapshotRef.current = committedState;
-          setPendingSyncCount(0);
-          try {
-            localStorage.setItem('topstore_pending_sync_v1', '0');
-          } catch {}
-          void persistLocalMirror(committedState, saveRes.revision);
-          const pendingCnt = (committedState.syncConflicts || []).filter((c) => c.status === 'pending').length;
-          setSyncStatus(pendingCnt > 0 ? 'conflict' : 'synced');
-          setLastSyncTime(new Date().toLocaleTimeString('ar-YE'));
-          setRealtimeStatus('connected');
-          return;
-        }
-
-        if (saveRes.status === 'conflict' && attempt < 2) {
-          // Concurrent write detected by Firestore transaction! Pull latest remote and run 3-way merge
-          const remoteRes = await loadStoreFromCloud();
-          if (remoteRes && remoteRes.dataJson) {
-            const remoteCleaned = sanitizeAndReconcileJournalEntries({
-              ...JSON.parse(remoteRes.dataJson),
-              cloudRevision: remoteRes.revision,
-              activeVersionId: remoteRes.activeVersionId
-            });
-            const mergeRes = mergeStoreStatesThreeWay(
-              baseSnapshotRef.current,
-              stamped,
-              remoteCleaned,
-              safeDevId
-            );
-            const nextMerged = sanitizeAndReconcileJournalEntries({
-              ...mergeRes.mergedState,
-              cloudRevision: remoteRes.revision
-            });
-
-            baseSnapshotRef.current = remoteCleaned;
-            lastAppliedCloudRevRef.current = remoteRes.revision;
-            prevStampedSnapshotRef.current = nextMerged;
-
-            suppressCloudPushRef.current = true;
-            setData(nextMerged);
-            try {
-              localStorage.setItem(STORAGE_KEY, JSON.stringify(nextMerged));
-            } catch {}
-            setTimeout(() => {
-              suppressCloudPushRef.current = false;
-            }, 350);
-
-            if (mergeRes.newConflicts.length > 0) {
-              mergeRes.newConflicts.forEach((c) => void recordSyncConflictInCloud(c));
-              setSyncStatus('conflict');
-              setSyncError('يوجد تعارض بين تعديلات جهازين يحتاج إلى معالجة يدوية.');
-              showNotification('تم اكتشاف تعارض متزامن بين جهازين وتم حفظ النسختين بأمان.', 'warning');
-              return;
-            }
-
-            // No field conflict -> cleanly retry transactional commit on top of new remote revision!
-            isPushingCloudRef.current = false;
-            await pushStateToCloudWithMerge(nextMerged, attempt + 1);
-            return;
-          }
-        }
-
-        if (saveRes.status === 'offline') {
-          setSyncStatus('offline');
-          setRealtimeStatus('offline');
-          setSyncError(saveRes.errorMessage || 'لا يوجد اتصال بالإنترنت');
-          return;
-        }
-
-        setSyncStatus('error');
-        setSyncError(saveRes.errorMessage || 'فشل الحفظ السحابي إلى Cloud Firestore');
-      } catch (err: any) {
-        const msg = err instanceof Error ? err.message : String(err);
-        setSyncStatus(typeof navigator !== 'undefined' && navigator.onLine === false ? 'offline' : 'error');
-        setSyncError(msg);
-      } finally {
-        isPushingCloudRef.current = false;
-        setIsSyncing(false);
-      }
-    },
-    [
-      firebaseUser,
-      sessionAuthorized,
-      sessionRole,
-      saveStoreToCloud,
-      loadStoreFromCloud,
-      persistLocalMirror,
-      recordSyncConflictInCloud
+      getBusinessFingerprint
     ]
   );
 
@@ -1304,20 +1979,29 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
   }, [firebaseUser, sessionAuthorized, applyAndReconcileCloud]);
 
+  applyCloudRef.current = applyAndReconcileCloud;
+
   const forceSyncNow = React.useCallback(async () => {
+    resetQuotaCooldown(true);
     if ((!firebaseUser || !sessionAuthorized) && getAuthSession()?.firebaseProof) {
       await connectCloudWithPasswordSession();
     }
-    if (pendingSyncCount > 0 && firebaseUser && sessionAuthorized) {
-      await pushStateToCloudWithMerge(dataRef.current);
+    const scope = activeScopeKeyRef.current;
+    const hasUnsynced = getUnsyncedOperations(scope).length > 0;
+    if (hasUnsynced && firebaseUser && sessionAuthorized) {
+      await drainPendingQueue({ force: true });
+    } else if (pendingSyncCount > 0 && firebaseUser && sessionAuthorized) {
+      await pushStateToCloudWithMerge(dataRef.current, 0, { force: true });
     } else {
       await syncWithServer();
     }
   }, [
+    resetQuotaCooldown,
     pendingSyncCount,
     firebaseUser,
     sessionAuthorized,
     connectCloudWithPasswordSession,
+    drainPendingQueue,
     pushStateToCloudWithMerge,
     syncWithServer
   ]);
@@ -1368,11 +2052,15 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   );
 
   // Firebase Firestore Real-time Sync & Initial Cloud-First Bootstrap
+  // Keyed strictly on primitive UID + sessionAuthorized to eliminate listener churn on token refresh
+  const firebaseUid = firebaseUser?.uid || null;
   useEffect(() => {
-    if (!firebaseUser || !sessionAuthorized) {
-      setHasInitializedFromCloud(false);
-      lastAppliedCloudRevRef.current = 0;
-      baseSnapshotRef.current = null;
+    if (!firebaseUid || !sessionAuthorized) {
+      if (!firebaseAuthenticated) {
+        setHasInitializedFromCloud(false);
+        lastAppliedCloudRevRef.current = 0;
+        baseSnapshotRef.current = null;
+      }
       return;
     }
 
@@ -1380,9 +2068,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const safeDevId = currentDev.deviceId.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 128);
     let isCancelled = false;
 
-    void applyAndReconcileCloud({ allowSeedIfEmpty: true });
+    void applyCloudRef.current({ allowSeedIfEmpty: true });
 
-    const unsubscribe = subscribeToCloudStore((manifest) => {
+    const unsubscribe = subscribeCloudRef.current((manifest) => {
       if (isCancelled) return;
       setRealtimeStatus('connected');
       if (
@@ -1393,7 +2081,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           pendingManifestRevRef.current = Math.max(pendingManifestRevRef.current, manifest.revision);
           return;
         }
-        void applyAndReconcileCloud();
+        void applyCloudRef.current();
       }
     });
 
@@ -1401,20 +2089,28 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       isCancelled = true;
       unsubscribe();
     };
-  }, [firebaseUser, sessionAuthorized, subscribeToCloudStore]);
+  }, [firebaseUid, firebaseAuthenticated, sessionAuthorized]);
 
-  // Persist local cache & trigger atomic transactional cloud push on genuine local mutations
+  // Persist local cache & enqueue incremental field-level delta operations on genuine local mutations
   useEffect(() => {
     // Only persist to localStorage once verified Cloud data exists so empty/pre-cloud shell never overwrites cloud cache
     if (Number(data?.cloudRevision || 0) > 0) {
-      try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
-      } catch (e) {
-        console.warn('Could not persist data to localStorage', e);
-      }
+      writeSafeStoreToLocalStorage(STORAGE_KEY, data);
     }
 
-    if (!firebaseUser || !sessionAuthorized || !hasInitializedFromCloud) {
+    if (skipCloudPushThisUpdateRef.current) {
+      skipCloudPushThisUpdateRef.current = false;
+      prevStampedSnapshotRef.current = data;
+      if (getUnsyncedOperations(activeScopeKeyRef.current).length === 0) {
+        lastCloudSyncedFingerprintRef.current = getBusinessFingerprint(data);
+      }
+      return;
+    }
+
+    if (!firebaseAuthenticated && (!firebaseUser || !sessionAuthorized)) {
+      return;
+    }
+    if (!hasInitializedFromCloud) {
       return;
     }
     if (suppressCloudPushRef.current) {
@@ -1422,29 +2118,78 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       return;
     }
 
-    // Track unsynced local mutation cleanly across reloads / offline intervals
-    setPendingSyncCount((prev) => {
-      const next = prev + 1;
-      try {
-        localStorage.setItem('topstore_pending_sync_v1', String(next));
-      } catch {}
-      return next;
-    });
+    const fp = getBusinessFingerprint(data);
+    if (fp && fp === lastCloudSyncedFingerprintRef.current) {
+      prevStampedSnapshotRef.current = data;
+      return;
+    }
+
+    if (sessionRole === 'viewer') {
+      return;
+    }
+
+    const currentDev = getOrCreateCurrentDevice();
+    const safeDevId = currentDev.deviceId.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 128);
+    const deltaOps = computeStoreDeltaOps(prevStampedSnapshotRef.current, data, safeDevId);
+    const stamped = stampLocalMutations(prevStampedSnapshotRef.current, data, safeDevId);
+    prevStampedSnapshotRef.current = stamped;
+
+    if (deltaOps.length === 0) {
+      return;
+    }
+
+    // Always persist incremental operations in user-isolated Pending Operations Queue BEFORE any network attempt
+    enqueueDeltaOperations(activeScopeKeyRef.current, deltaOps, 'saved_locally');
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setSyncStatus('offline');
+      setRealtimeStatus('offline');
+      return;
+    }
+
+    // Respect Firestore write quota cooldown so we never trigger SDK retry storms
+    if (quotaExceeded || !sessionAuthorized) {
+      setSyncStatus(quotaExceeded ? 'quota_exceeded' : 'offline');
+      if (quotaExceeded) {
+        setSyncError(FIRESTORE_QUOTA_ERROR_MESSAGE_AR);
+      }
+      return;
+    }
 
     const timer = setTimeout(() => {
-      if (suppressCloudPushRef.current) return;
-      void pushStateToCloudWithMerge(data);
-    }, 900);
+      if (suppressCloudPushRef.current || quotaExceeded) return;
+      void drainPendingQueue();
+    }, 2500);
 
     return () => clearTimeout(timer);
-  }, [data, firebaseUser, sessionAuthorized, hasInitializedFromCloud, pushStateToCloudWithMerge]);
+  }, [
+    data,
+    firebaseUser,
+    firebaseAuthenticated,
+    sessionAuthorized,
+    sessionRole,
+    hasInitializedFromCloud,
+    quotaExceeded,
+    drainPendingQueue,
+    getBusinessFingerprint,
+    writeSafeStoreToLocalStorage
+  ]);
 
-  // Online/Offline & Tab Visibility listeners for automatic recovery without duplicate commits
+  // Online/Offline & Tab Visibility listeners without redundant reads when live onSnapshot is healthy
   useEffect(() => {
     const handleOnline = () => {
       setRealtimeStatus('connected');
-      if (firebaseUser && sessionAuthorized) {
-        void forceSyncNow();
+      if (!firebaseUser) return;
+      if (quotaExceeded) {
+        return;
+      }
+      if (sessionAuthorized) {
+        const unsynced = getUnsyncedOperations(activeScopeKeyRef.current);
+        if (unsynced.length > 0) {
+          void drainPendingQueue();
+        } else {
+          void applyCloudRef.current();
+        }
       }
     };
     const handleOffline = () => {
@@ -1452,11 +2197,13 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       setRealtimeStatus('offline');
     };
     const handleVisibility = () => {
-      if (document.visibilityState === 'visible' && firebaseUser && sessionAuthorized) {
+      if (document.visibilityState === 'visible' && firebaseUser && sessionAuthorized && !quotaExceeded) {
         const now = Date.now();
-        if (now - lastVisibilitySyncRef.current < 15_000) return;
+        // When live onSnapshot listener is already connected, skip redundant tab-switch manifest reads unless >= 3 minutes stale
+        const throttleMs = realtimeStatus === 'connected' ? 180_000 : 30_000;
+        if (now - lastVisibilitySyncRef.current < throttleMs) return;
         lastVisibilitySyncRef.current = now;
-        void applyAndReconcileCloud();
+        void applyCloudRef.current();
       }
     };
 
@@ -1469,7 +2216,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       window.removeEventListener('offline', handleOffline);
       document.removeEventListener('visibilitychange', handleVisibility);
     };
-  }, [firebaseUser, sessionAuthorized, forceSyncNow, applyAndReconcileCloud]);
+  }, [firebaseUser, sessionAuthorized, quotaExceeded, realtimeStatus, drainPendingQueue]);
 
   // Quick settings dictionary
   const settings = useMemo(() => {
@@ -1495,7 +2242,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       receiptNumber: p.receiptNumber || (p.paymentNumber ? p.paymentNumber.replace('PAY-', 'RCT-') : `RCT-${new Date().getFullYear()}-${String(idx + 1).padStart(3, '0')}`),
       status: p.status || 'approved',
       paymentType: p.paymentType || 'دفعة مسددة',
-      createdByName: p.createdByName || 'أحمد الإدريسي (أمين الصندوق)'
+      createdByName: p.createdByName || 'النظام (سجل تاريخي)'
     }));
   }, [rawPayments]);
 
@@ -1728,7 +2475,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   // Total customer debts
   const totalCustomerDebts = useMemo(() => {
     return customers.reduce((sum, c) => sum + getCustomerBalance(c.id), 0);
-  }, [customers, orders]);
+  }, [customers, orders, payments]);
 
   // Total other receivables
   const totalReceivables = useMemo(() => {
@@ -1743,6 +2490,17 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       .filter(e => e.status !== 'cancelled')
       .reduce((sum, e) => sum + (parseFloat(String(e.amount)) || 0), 0);
   }, [expenses]);
+
+  // Returns & Exchanges (الاسترجاع والاستبدال)
+  const returns: ReturnRecord[] = useMemo(() => {
+    return (data.tables.returns || []) as ReturnRecord[];
+  }, [data.tables.returns]);
+
+  const totalReturns = useMemo(() => {
+    return returns
+      .filter(r => r.status !== 'cancelled')
+      .reduce((sum, r) => sum + (parseFloat(String(r.amount)) || 0), 0);
+  }, [returns]);
 
   // Marketing performance analytics (ROAS, CAC, ROI, conversion, best campaign/channel)
   const marketingStats = useMemo<MarketingStats>(() => {
@@ -1821,6 +2579,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   // Operational Action Handlers
   const addCustomer = (customer: Omit<Customer, 'id' | 'createdAt'>): Customer => {
+    assertStorePermission('customers.create', 'إضافة عميل جديد');
     const newId = Date.now();
     const newCust: Customer = {
       ...customer,
@@ -1849,6 +2608,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const updateCustomer = (updated: Customer) => {
+    if (!checkStorePermission('customers.edit', 'تعديل بيانات عميل')) return;
     setData(prev => {
       const existingCust = prev.tables.customers.find(c => c.id === updated.id);
       const auditEntry = createAuditEntry({
@@ -1872,6 +2632,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const deleteCustomer = (id: number) => {
+    if (!checkStorePermission('customers.delete', 'حذف عميل')) return;
     setData(prev => {
       const target = prev.tables.customers.find(c => c.id === id);
       const auditEntry = createAuditEntry({
@@ -1894,9 +2655,29 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const addOrder = (
-    orderData: Omit<Order, 'id' | 'createdAt' | 'remainingAmount' | 'paidAmount' | 'totalAmount'>,
+    orderData: Omit<Order, 'id' | 'createdAt' | 'remainingAmount' | 'paidAmount' | 'totalAmount'> & { idempotencyKey?: string },
     initialPayment?: { amount: number; accountId: number; paymentMethod: string }
   ): Order => {
+    assertStorePermission('orders.create', 'إنشاء طلب جديد');
+    const explicitKey = orderData.idempotencyKey ? `ord:${orderData.idempotencyKey}` : '';
+    const autoSig = `ord_sig:${orderData.customerId}:${String(orderData.orderNumber || '').trim()}:${orderData.subtotal}:${orderData.discount || 0}:${orderData.shippingFee || 0}:${initialPayment?.amount || 0}`;
+    if (explicitKey) {
+      const existingCheck = checkIdempotency(explicitKey, dataRef.current.tables.idempotencyRecords || []);
+      const inMem = recentIdempotencyRef.current.get(explicitKey);
+      if (existingCheck.isDuplicate || inMem) {
+        showNotification('تم منع تكرار إنشاء الطلب (Idempotency Key Active)', 'warning');
+        if (inMem?.result) return inMem.result;
+        const foundOrder = dataRef.current.tables.orders.find((o) => String(o.id) === String(existingCheck.previousRecord?.entityId));
+        if (foundOrder) return foundOrder;
+      }
+    } else {
+      const recent = recentIdempotencyRef.current.get(autoSig);
+      if (recent && Date.now() - recent.ts < 4000 && recent.result) {
+        showNotification('تم منع تكرار تسجيل نفس الطلب خلال ثوانٍ.', 'warning');
+        return recent.result;
+      }
+    }
+
     const orderId = Date.now();
     const orderDate = new Date().toISOString();
     const periodCheck = assertFiscalPeriodOpen(orderDate, fiscalPeriods);
@@ -1965,7 +2746,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         statement: `عربون ودفعة أولى للطلب ${orderData.orderNumber}`,
         notes: `دفعة أولى للطلب ${orderData.orderNumber}`,
         status: 'approved',
-        createdByName: 'أحمد الإدريسي (أمين الصندوق)',
+        createdByName: getActiveActorInfo().performedBy,
         createdAt: new Date().toISOString()
       };
       newPayments = [paymentRecord, ...newPayments];
@@ -2109,6 +2890,13 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         newValue: `${totalAmount.toLocaleString()} ريال`
       });
 
+      const nextIdempotency = explicitKey
+        ? [
+            { key: explicitKey, operationType: 'create_order', entityId: orderId, createdAt: orderDate },
+            ...(prev.tables.idempotencyRecords || [])
+          ].slice(0, 200)
+        : prev.tables.idempotencyRecords;
+
       return {
         ...prev,
         tables: {
@@ -2118,16 +2906,19 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           financialTransactions: newTransactions,
           journalEntries: newJournals,
           discountCodes: updatedDiscountCodes,
+          ...(nextIdempotency ? { idempotencyRecords: nextIdempotency } : {}),
           auditLogs: [newAuditLog, ...(prev.tables.auditLogs || [])]
         }
       };
     });
 
+    recentIdempotencyRef.current.set(explicitKey || autoSig, { ts: Date.now(), result: newOrder });
     showNotification(`تم حفظ الطلب #${orderData.orderNumber} وتوليد قيد اليومية الآلي بنجاح`, 'success');
     return newOrder;
   };
 
   const updateOrder = (updatedOrder: Order) => {
+    if (!checkStorePermission('orders.edit', 'تعديل طلب')) return;
     setData(prev => {
       const oldOrder = prev.tables.orders.find(o => o.id === updatedOrder.id);
       if (!oldOrder) return prev;
@@ -2354,6 +3145,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const deleteOrder = (orderId: number, options?: { deleteJournal?: boolean; deletePayments?: boolean }) => {
+    if (!checkStorePermission('orders.cancel', 'إلغاء/حذف طلب')) return;
     setData(prev => {
       const order = prev.tables.orders.find(o => o.id === orderId);
       if (!order || order.status === 'cancelled') return prev;
@@ -2439,6 +3231,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const updateOrderStatus = (orderId: number, status: Order['status']) => {
+    if (!checkStorePermission('orders.edit', 'تحديث حالة الطلب')) return;
     setData(prev => {
       const targetOrder = prev.tables.orders.find(o => o.id === orderId);
       const statusLabels: Record<string, string> = {
@@ -2469,6 +3262,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const consolidateOrders = (masterOrderId: number, orderIdsToMerge: number[]) => {
+    if (!checkStorePermission('orders.edit', 'دمج الطلبات')) return;
     setData(prev => {
       const allOrders = [...prev.tables.orders];
       const masterOrder = allOrders.find(o => o.id === masterOrderId);
@@ -2540,6 +3334,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const collectDeliveryFee = (orderId: number, accountId: number) => {
+    if (!checkStorePermission('payments.create', 'تحصيل رسوم توصيل')) return;
     const order = orders.find(o => o.id === orderId);
     if (!order || order.deliveryFee <= 0) return;
 
@@ -2618,7 +3413,28 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     deliveryPaymentMethod?: 'cash_to_courier' | 'transfer_to_wallet';
     deliveryFee?: number;
     courierCustodyAmount?: number;
+    idempotencyKey?: string;
   }): Payment => {
+    assertStorePermission('payments.create', 'تسجيل دفعة / سند قبض');
+    const explicitKey = p.idempotencyKey ? `pay:${p.idempotencyKey}` : '';
+    const autoSig = `pay_sig:${p.customerId}:${p.orderId || 'acct'}:${p.amount}:${p.accountId}:${p.paymentMethod}`;
+    if (explicitKey) {
+      const existingCheck = checkIdempotency(explicitKey, dataRef.current.tables.idempotencyRecords || []);
+      const inMem = recentIdempotencyRef.current.get(explicitKey);
+      if (existingCheck.isDuplicate || inMem) {
+        showNotification('تم منع تكرار تسجيل السند/الدفعة (Idempotency Key Active)', 'warning');
+        if (inMem?.result) return inMem.result;
+        const foundPay = dataRef.current.tables.payments.find((pay) => String(pay.id) === String(existingCheck.previousRecord?.entityId));
+        if (foundPay) return foundPay;
+      }
+    } else {
+      const recent = recentIdempotencyRef.current.get(autoSig);
+      if (recent && Date.now() - recent.ts < 4000 && recent.result) {
+        showNotification('تم منع تكرار تسجيل نفس الدفعة خلال ثوانٍ.', 'warning');
+        return recent.result;
+      }
+    }
+
     const customer = customers.find(c => c.id === p.customerId);
     const acc = accounts.find(a => a.id === p.accountId);
     const targetOrder = p.orderId ? orders.find(o => o.id === p.orderId) : undefined;
@@ -2691,7 +3507,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       statement: p.statement || defaultStatement,
       notes: p.notes,
       status: 'approved',
-      createdByName: 'أحمد الإدريسي (أمين الصندوق)',
+      createdByName: getActiveActorInfo().performedBy,
       courierId: p.courierId || null,
       courierName: selectedCourier?.name,
       deliveryPaymentMethod: p.deliveryPaymentMethod,
@@ -2733,8 +3549,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       status: 'posted',
       currency: 'YER',
       exchangeRate: 1,
-      createdBy: 'أحمد الإدريسي (أمين الصندوق)',
-      postedBy: 'أحمد الإدريسي (أمين الصندوق)',
+      createdBy: getActiveActorInfo().performedBy,
+      postedBy: getActiveActorInfo().performedBy,
       postedAt: payDate,
       createdAt: payDate,
       lines: [
@@ -2970,6 +3786,13 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         }
       }
 
+      const nextIdempotency = explicitKey
+        ? [
+            { key: explicitKey, operationType: 'record_payment', entityId: paymentId, createdAt: payDate },
+            ...(prev.tables.idempotencyRecords || [])
+          ].slice(0, 200)
+        : prev.tables.idempotencyRecords;
+
       return {
         ...prev,
         tables: {
@@ -2980,10 +3803,13 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           journalEntries: [je, ...prev.tables.journalEntries],
           deliveryOrders: nextDeliveryOrders,
           couriers: nextCouriers,
+          ...(nextIdempotency ? { idempotencyRecords: nextIdempotency } : {}),
           auditLogs: [auditLog, ...(prev.tables.auditLogs || [])]
         }
       };
     });
+
+    recentIdempotencyRef.current.set(explicitKey || autoSig, { ts: Date.now(), result: newPayment });
 
     if (isCashToCourier) {
       showNotification(
@@ -3001,6 +3827,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const cancelPayment = (paymentId: number, reason?: string) => {
+    if (!checkStorePermission('payments.reverse', 'إلغاء سند قبض')) return;
     setData(prev => {
       const paymentToCancel = prev.tables.payments.find(p => p.id === paymentId);
       if (!paymentToCancel || paymentToCancel.status === 'cancelled') return prev;
@@ -3139,6 +3966,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       deliveryFee?: number;
     }
   ): Payment | void => {
+    if (!checkStorePermission('payments.edit', 'تعديل سند قبض')) return;
     let resultingPayment: Payment | null = null;
     setData(prev => {
       const existing = prev.tables.payments.find(p => p.id === paymentId);
@@ -3325,6 +4153,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const deletePayment = (paymentId: number, options?: { deleteJournal?: boolean; permanent?: boolean }) => {
+    if (!checkStorePermission('payments.reverse', 'حذف سند قبض')) return;
     const payment = data.tables.payments.find(p => p.id === paymentId);
     if (!payment) return;
 
@@ -3381,6 +4210,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const cleanDuplicatePayments = (): { removedCount: number } => {
+    if (!checkStorePermission('payments.reverse', 'تنظيف الدفعات المكررة')) return { removedCount: 0 };
     let removedCount = 0;
     setData(prev => {
       const existingPayments = prev.tables.payments || [];
@@ -3467,6 +4297,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const fixDuplicateOrder9 = (): { success: boolean; message: string } => {
+    if (!checkStorePermission('orders.edit', 'تصحيح طلب مكرر')) {
+      return { success: false, message: getPermissionDeniedMessage('تصحيح طلب مكرر') };
+    }
     let resultMessage = '';
     setData(prev => {
       const cust = prev.tables.customers.find(
@@ -3561,7 +4394,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           paymentType: 'دفعة أولى',
           statement: 'سند قبض تلقائي للطلب 9',
           status: 'approved',
-          createdByName: 'أمين الصندوق',
+          createdByName: getActiveActorInfo().performedBy,
           createdAt: '2026-09-30T18:36:47.727Z'
         });
       }
@@ -3580,7 +4413,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           paymentType: 'دفعة لاحقة',
           statement: 'سداد دفعة لاحقة للطلب 9 (SHEIN)',
           status: 'approved',
-          createdByName: 'أحمد الإدريسي (أمين الصندوق)',
+          createdByName: getActiveActorInfo().performedBy,
           createdAt: '2026-09-30T18:40:58.089Z'
         });
       }
@@ -3599,7 +4432,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           paymentType: 'دفعة لاحقة',
           statement: 'سداد دفعة للطلب 9 - اسماء ابراهيم عبد القوي',
           status: 'approved',
-          createdByName: 'أحمد الإدريسي (أمين الصندوق)',
+          createdByName: getActiveActorInfo().performedBy,
           createdAt: '2026-10-09T21:39:19.055Z'
         });
       }
@@ -3637,7 +4470,25 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     description: string;
     notes?: string;
     campaignId?: number | null;
+    idempotencyKey?: string;
   }) => {
+    if (!checkStorePermission('expenses.create', 'تسجيل مصروف')) return;
+    const explicitKey = exp.idempotencyKey ? `exp:${exp.idempotencyKey}` : '';
+    const autoSig = `exp_sig:${exp.category}:${exp.amount}:${exp.accountId}:${exp.description.trim()}`;
+    if (explicitKey) {
+      const existingCheck = checkIdempotency(explicitKey, dataRef.current.tables.idempotencyRecords || []);
+      if (existingCheck.isDuplicate || recentIdempotencyRef.current.has(explicitKey)) {
+        showNotification('تم منع تكرار تسجيل المصروف (Idempotency Key Active)', 'warning');
+        return;
+      }
+    } else {
+      const recent = recentIdempotencyRef.current.get(autoSig);
+      if (recent && Date.now() - recent.ts < 4000) {
+        showNotification('تم منع تكرار تسجيل نفس المصروف خلال ثوانٍ.', 'warning');
+        return;
+      }
+    }
+
     const acc = accounts.find(a => a.id === exp.accountId);
     const expId = Date.now();
     const expDate = new Date().toISOString();
@@ -3745,6 +4596,13 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         newValue: `${Number(exp.amount).toLocaleString()} ر.ي`
       });
 
+      const nextIdempotency = explicitKey
+        ? [
+            { key: explicitKey, operationType: 'create_expense', entityId: expId, createdAt: expDate },
+            ...(prev.tables.idempotencyRecords || [])
+          ].slice(0, 200)
+        : prev.tables.idempotencyRecords;
+
       return {
         ...prev,
         tables: {
@@ -3753,14 +4611,17 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           financialTransactions: [trx, ...prev.tables.financialTransactions],
           journalEntries: [je, ...prev.tables.journalEntries],
           marketingCampaigns: updatedCampaigns,
+          ...(nextIdempotency ? { idempotencyRecords: nextIdempotency } : {}),
           auditLogs: [newAuditLog, ...(prev.tables.auditLogs || [])]
         }
       };
     });
+    recentIdempotencyRef.current.set(explicitKey || autoSig, { ts: Date.now(), result: newExpense });
     showNotification(`تم تسجيل المصروف ${expNumber} وتوليد قيد اليومية المحاسبي بنجاح`, 'success');
   };
 
   const updateExpense = (id: number, updateData: Partial<Expense>) => {
+    if (!checkStorePermission('expenses.edit', 'تعديل مصروف')) return;
     setData(prev => {
       const oldExp = prev.tables.expenses.find(e => e.id === id);
       if (!oldExp) return prev;
@@ -3855,6 +4716,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const deleteExpense = (id: number, options?: { deleteJournal?: boolean }) => {
+    if (!checkStorePermission('expenses.delete', 'حذف مصروف')) return;
     setData(prev => {
       const exp = prev.tables.expenses.find(e => e.id === id);
       if (!exp || exp.status === 'cancelled') return prev;
@@ -3974,6 +4836,300 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     showNotification(`تطبيق معايير التدقيق: تم إلغاء المصروف عبر قيد عكسي رسمي للحفاظ على دورة حياة السجلات المالية.`, 'success');
   };
 
+  // Returns & Exchanges Engine (تسجيل استرجاع أو استبدال وسحب المبلغ من المحفظة وخصمه من الأرباح)
+  const addReturn = (params: {
+    type: ReturnRecordType;
+    orderId: number;
+    amount: number;
+    accountId: number;
+    returnDate?: string;
+    reason: string;
+    notes?: string;
+  }): ReturnRecord => {
+    assertStorePermission('payments.reverse', 'تسجيل مرتجع مبيعات');
+    const cleanAmount = roundCurrency(Number(params.amount) || 0);
+    if (cleanAmount <= 0) {
+      showNotification('يجب إدخال مبلغ صحيح أكبر من صفر.', 'error');
+      throw new Error('المبلغ غير صالح');
+    }
+
+    const order = orders.find(o => Number(o.id) === Number(params.orderId));
+    if (!order) {
+      showNotification('يرجى اختيار الطلب المراد الاسترجاع أو الاستبدال منه.', 'error');
+      throw new Error('الطلب غير موجود');
+    }
+
+    const acc = accounts.find(a => Number(a.id) === Number(params.accountId));
+    if (!acc) {
+      showNotification('يرجى اختيار المحفظة أو الحساب المسحوب منه المبلغ.', 'error');
+      throw new Error('الحساب غير موجود');
+    }
+
+    const retDateOnly = (params.returnDate || new Date().toISOString().split('T')[0]).slice(0, 10);
+    const periodCheck = assertFiscalPeriodOpen(retDateOnly, fiscalPeriods);
+    if (!periodCheck.allowed) {
+      showNotification(periodCheck.reason || 'الفترة المالية مقفلة.', 'error');
+      throw new Error(periodCheck.reason);
+    }
+
+    const customer = customers.find(c => Number(c.id) === Number(order.customerId));
+    const customerName = customer?.name || order.customerName || 'عميل';
+    const customerCode = customer?.code || order.customerCode || '';
+
+    const now = new Date().toISOString();
+    const baseId = Date.now();
+    const prefix = params.type === 'exchange' ? 'EXC' : 'RET';
+    const typeLabel = params.type === 'exchange' ? 'استبدال' : 'استرجاع';
+    const returnNumber = `${prefix}-${retDateOnly.slice(0, 4)}-${String(baseId).slice(-5)}`;
+    const trxId = baseId + 1;
+    const jeId = baseId + 2;
+
+    const trx: FinancialTransaction = {
+      id: trxId,
+      transactionNumber: `TRX-${prefix}-${String(baseId).slice(-6)}`,
+      transactionDate: retDateOnly,
+      accountId: acc.id,
+      type: 'withdrawal',
+      amount: cleanAmount,
+      orderId: order.id,
+      customerId: order.customerId,
+      returnId: baseId,
+      referenceNumber: returnNumber,
+      notes: params.notes || null,
+      description: `${typeLabel} على طلب #${order.orderNumber} (${customerName}) — خصم من ${acc.name} والأرباح: ${params.reason}`,
+      createdAt: now
+    };
+
+    const accChartRes = resolveChartAccount(acc.name, 'credit', acc.id);
+    const je: JournalEntry = {
+      id: jeId,
+      entryNumber: `JE-${prefix}-${String(baseId).slice(-6)}`,
+      sourceType: 'return',
+      sourceId: baseId,
+      sourceNumber: returnNumber,
+      transactionId: trxId,
+      status: 'posted',
+      date: retDateOnly,
+      currency: 'YER',
+      exchangeRate: 1,
+      createdBy: 'system',
+      postedBy: 'system',
+      postedAt: now,
+      description: `${typeLabel} طلب #${order.orderNumber} (${customerName}) بمبلغ ${cleanAmount.toLocaleString()} ر.ي — سحب من ${acc.name} وخصم من الأرباح (${params.reason})`,
+      createdAt: now,
+      lines: [
+        {
+          id: baseId + 3,
+          journalEntryId: jeId,
+          accountId: null,
+          accountName: 'مصروفات - استرجاع واستبدال',
+          chartAccountId: 509,
+          chartAccountCode: '509',
+          side: 'debit',
+          amount: cleanAmount,
+          currency: 'YER',
+          exchangeRate: 1,
+          baseAmount: cleanAmount,
+          notes: `${typeLabel} طلب #${order.orderNumber} — ${params.reason}`
+        },
+        {
+          id: baseId + 4,
+          journalEntryId: jeId,
+          accountId: acc.id,
+          accountName: acc.name,
+          chartAccountId: accChartRes.id,
+          chartAccountCode: accChartRes.code,
+          side: 'credit',
+          amount: cleanAmount,
+          currency: 'YER',
+          exchangeRate: 1,
+          baseAmount: cleanAmount,
+          notes: `سحب ${typeLabel} #${returnNumber}`
+        }
+      ]
+    };
+
+    const newReturn: ReturnRecord = {
+      id: baseId,
+      returnNumber,
+      type: params.type,
+      orderId: order.id,
+      orderNumber: order.orderNumber,
+      customerId: order.customerId,
+      customerName,
+      customerCode,
+      accountId: acc.id,
+      accountName: acc.name,
+      amount: cleanAmount,
+      returnDate: retDateOnly,
+      reason: params.reason,
+      notes: params.notes || null,
+      status: 'active',
+      financialTransactionId: trxId,
+      journalEntryId: jeId,
+      createdAt: now
+    };
+
+    const auditEntry = createAuditEntry({
+      action: `تسجيل ${typeLabel} وخصم من الأرباح`,
+      entityType: 'return',
+      entityId: baseId,
+      entityLabel: `${returnNumber} | طلب #${order.orderNumber}`,
+      description: `تم تسجيل ${typeLabel} للطلب #${order.orderNumber} (${customerName}) بمبلغ ${cleanAmount.toLocaleString()} ر.ي مسحوب من (${acc.name}) ومخصوم من الأرباح — السبب: ${params.reason}`,
+      newValue: `${cleanAmount.toLocaleString()} ر.ي من ${acc.name}`
+    });
+
+    setData(prev => {
+      const updatedJournals = [je, ...(prev.tables.journalEntries || [])];
+      return {
+        ...prev,
+        tables: {
+          ...prev.tables,
+          returns: [newReturn, ...((prev.tables.returns || []) as ReturnRecord[])],
+          financialTransactions: [trx, ...(prev.tables.financialTransactions || [])],
+          journalEntries: updatedJournals,
+          journalLines: updatedJournals.flatMap(e => e.lines || []),
+          auditLogs: [auditEntry, ...(prev.tables.auditLogs || [])]
+        }
+      };
+    });
+
+    showNotification(
+      `تم تسجيل ${typeLabel} (${returnNumber}) للطلب #${order.orderNumber}: تم سحب ${cleanAmount.toLocaleString()} ر.ي من ${acc.name} وخصمها من الأرباح.`,
+      'success'
+    );
+    return newReturn;
+  };
+
+  const cancelReturn = (returnId: number, reason?: string) => {
+    if (!checkStorePermission('payments.reverse', 'إلغاء مرتجع')) return;
+    const ret = returns.find(r => Number(r.id) === Number(returnId));
+    if (!ret || ret.status === 'cancelled') return;
+
+    const now = new Date().toISOString();
+    const baseId = Date.now();
+    const cancelReason = reason?.trim() || 'إلغاء عملية الاسترجاع/الاستبدال';
+    const acc = accounts.find(a => Number(a.id) === Number(ret.accountId));
+    const accName = acc?.name || ret.accountName || 'المحفظة';
+    const typeLabel = ret.type === 'exchange' ? 'استبدال' : 'استرجاع';
+
+    setData(prev => {
+      const existingRet = ((prev.tables.returns || []) as ReturnRecord[]).find(r => Number(r.id) === Number(returnId));
+      if (!existingRet || existingRet.status === 'cancelled') return prev;
+
+      const origJe = (prev.tables.journalEntries || []).find(
+        j => (j.sourceType === 'return' && Number(j.sourceId) === Number(returnId)) || Number(j.id) === Number(existingRet.journalEntryId)
+      );
+
+      const revTrx: FinancialTransaction = {
+        id: baseId + 1,
+        transactionNumber: `TRX-REV-RET-${String(baseId).slice(-6)}`,
+        transactionDate: now.split('T')[0],
+        accountId: existingRet.accountId,
+        type: 'deposit',
+        amount: existingRet.amount,
+        orderId: existingRet.orderId,
+        customerId: existingRet.customerId,
+        returnId: existingRet.id,
+        referenceNumber: existingRet.returnNumber,
+        description: `استعادة رصيد إلى ${accName} لإلغاء ${typeLabel} #${existingRet.returnNumber} (طلب #${existingRet.orderNumber})`,
+        createdAt: now
+      };
+
+      const accChart = resolveChartAccount(accName, 'debit', existingRet.accountId);
+      const revJe: JournalEntry = {
+        id: baseId + 2,
+        entryNumber: `JE-REV-RET-${String(baseId).slice(-6)}`,
+        sourceType: 'reversal',
+        sourceId: existingRet.id,
+        sourceNumber: existingRet.returnNumber,
+        reversesEntryId: origJe ? origJe.id : null,
+        reversalReason: cancelReason,
+        status: 'posted',
+        date: now.split('T')[0],
+        currency: 'YER',
+        exchangeRate: 1,
+        createdBy: 'system',
+        postedBy: 'system',
+        postedAt: now,
+        description: `قيد عكسي لإلغاء ${typeLabel} #${existingRet.returnNumber} واستعادة ${existingRet.amount.toLocaleString()} ر.ي إلى ${accName} والأرباح`,
+        createdAt: now,
+        lines: [
+          {
+            id: baseId + 3,
+            journalEntryId: baseId + 2,
+            accountId: existingRet.accountId,
+            accountName: accName,
+            chartAccountId: accChart.id,
+            chartAccountCode: accChart.code,
+            side: 'debit',
+            amount: existingRet.amount,
+            currency: 'YER',
+            exchangeRate: 1,
+            baseAmount: existingRet.amount
+          },
+          {
+            id: baseId + 4,
+            journalEntryId: baseId + 2,
+            accountId: null,
+            accountName: `عكس مصروفات - استرجاع واستبدال (${existingRet.returnNumber})`,
+            chartAccountId: 509,
+            chartAccountCode: '509',
+            side: 'credit',
+            amount: existingRet.amount,
+            currency: 'YER',
+            exchangeRate: 1,
+            baseAmount: existingRet.amount
+          }
+        ]
+      };
+
+      const updatedJournals = [
+        revJe,
+        ...(prev.tables.journalEntries || []).map(j => {
+          if (origJe && Number(j.id) === Number(origJe.id)) {
+            return {
+              ...j,
+              status: 'reversed' as const,
+              isReversed: true,
+              reversedByEntryId: revJe.id,
+              reversalReason: cancelReason
+            };
+          }
+          return j;
+        })
+      ];
+
+      const auditEntry = createAuditEntry({
+        action: `إلغاء ${typeLabel} واستعادة الرصيد والأرباح`,
+        entityType: 'return',
+        entityId: existingRet.id,
+        entityLabel: existingRet.returnNumber,
+        description: `تم إلغاء ${typeLabel} #${existingRet.returnNumber} (طلب #${existingRet.orderNumber}) واستعادة ${existingRet.amount.toLocaleString()} ر.ي إلى ${accName} وإعادتها للأرباح — السبب: ${cancelReason}`,
+        oldValue: 'نشط',
+        newValue: 'ملغى'
+      });
+
+      return {
+        ...prev,
+        tables: {
+          ...prev.tables,
+          returns: ((prev.tables.returns || []) as ReturnRecord[]).map(r =>
+            Number(r.id) === Number(returnId)
+              ? { ...r, status: 'cancelled' as const, cancelledAt: now }
+              : r
+          ),
+          financialTransactions: [revTrx, ...(prev.tables.financialTransactions || [])],
+          journalEntries: updatedJournals,
+          journalLines: updatedJournals.flatMap(e => e.lines || []),
+          auditLogs: [auditEntry, ...(prev.tables.auditLogs || [])]
+        }
+      };
+    });
+
+    showNotification(`تم إلغاء ${typeLabel} #${ret.returnNumber} واستعادة المبلغ إلى المحفظة والأرباح.`, 'warning');
+  };
+
   // Automated & Manual Journal Entries Engine
   const addJournalEntry = (entryData: {
     entryNumber?: string;
@@ -3983,7 +5139,27 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     sourceType?: JournalEntry['sourceType'];
     sourceId?: number | string | null;
     sourceNumber?: string | null;
+    idempotencyKey?: string;
   }) => {
+    assertStorePermission('journal.create', 'إنشاء قيد يومية');
+    const explicitKey = entryData.idempotencyKey ? `je:${entryData.idempotencyKey}` : '';
+    const autoSig = `je_sig:${entryData.description.trim()}:${entryData.lines.map((l) => `${l.side}:${l.amount}`).join(',')}`;
+    if (explicitKey) {
+      const existingCheck = checkIdempotency(explicitKey, dataRef.current.tables.idempotencyRecords || []);
+      const inMem = recentIdempotencyRef.current.get(explicitKey);
+      if (existingCheck.isDuplicate || inMem) {
+        showNotification('تم منع تكرار ترحيل قيد اليومية (Idempotency Key Active)', 'warning');
+        if (inMem?.result) return inMem.result;
+        const foundJe = dataRef.current.tables.journalEntries.find((j) => String(j.id) === String(existingCheck.previousRecord?.entityId));
+        if (foundJe) return foundJe;
+      }
+    } else {
+      const recent = recentIdempotencyRef.current.get(autoSig);
+      if (recent && Date.now() - recent.ts < 4000 && recent.result) {
+        showNotification('تم منع تكرار ترحيل نفس القيد المحاسبي خلال ثوانٍ.', 'warning');
+        return recent.result;
+      }
+    }
     const jeId = Date.now();
     const entryNumber = entryData.entryNumber || `JE-MAN-${Date.now().toString().slice(-6)}`;
     const createdAt = entryData.date ? new Date(entryData.date).toISOString() : new Date().toISOString();
@@ -4031,6 +5207,13 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         newValue: JSON.stringify({ entryNumber, linesCount: formattedLines.length })
       });
 
+      const nextIdempotency = explicitKey
+        ? [
+            { key: explicitKey, operationType: 'create_journal', entityId: jeId, createdAt },
+            ...(prev.tables.idempotencyRecords || [])
+          ].slice(0, 200)
+        : prev.tables.idempotencyRecords;
+
       const nextEntries = [newEntry, ...prev.tables.journalEntries];
       return {
         ...prev,
@@ -4038,11 +5221,13 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           ...prev.tables,
           journalEntries: nextEntries,
           journalLines: nextEntries.flatMap(e => e.lines || []),
+          ...(nextIdempotency ? { idempotencyRecords: nextIdempotency } : {}),
           auditLogs: [auditLog, ...(prev.tables.auditLogs || [])]
         }
       };
     });
 
+    recentIdempotencyRef.current.set(explicitKey || autoSig, { ts: Date.now(), result: newEntry });
     showNotification(`تم ترحيل قيد اليومية #${entryNumber} بنجاح`, 'success');
     return newEntry;
   };
@@ -4052,6 +5237,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     updateData: { description?: string; lines?: JournalLine[]; date?: string; sourceNumber?: string },
     options?: { syncSourceDocument?: boolean }
   ) => {
+    if (!checkStorePermission('journal.create', 'تعديل قيد يومية')) return;
     const existing = data.tables.journalEntries.find(j => j.id === id);
     if (!existing) return;
 
@@ -4229,6 +5415,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const deleteJournalEntry = (id: number, cascadeOptions?: { deleteSourceDocument?: boolean; reason?: string }) => {
+    if (!checkStorePermission('journal.reverse', 'حذف قيد يومية')) return;
     const entry = data.tables.journalEntries.find(j => j.id === id);
     if (!entry) return;
 
@@ -4381,6 +5568,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const restoreJournalEntry = (id: number) => {
+    if (!checkStorePermission('journal.reverse', 'استعادة قيد يومية')) return;
     const entry = data.tables.journalEntries.find(j => j.id === id);
     if (!entry) return;
 
@@ -4496,6 +5684,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const permanentlyDeleteJournalEntry = (id: number) => {
+    if (!checkStorePermission('journal.reverse', 'حذف قيد يومية نهائياً')) return;
     const entry = data.tables.journalEntries.find(j => j.id === id);
     if (!entry) return;
 
@@ -4548,6 +5737,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const emptyTrashJournalEntries = (): number => {
+    if (!checkStorePermission('journal.reverse', 'إفراغ سلة محذوفات القيود')) return 0;
     const voidEntries = data.tables.journalEntries.filter(j => j.status === 'void');
     if (voidEntries.length === 0) {
       showNotification('سلة المحذوفات فارغة بالفعل.', 'warning');
@@ -4601,6 +5791,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const restoreAllDeletedJournalEntries = (): number => {
+    if (!checkStorePermission('journal.reverse', 'استعادة كافة القيود المحذوفة')) return 0;
     const restorableCount = data.tables.journalEntries.filter(
       j => j.status === 'void' || j.isReversed || j.status === 'reversed'
     ).length;
@@ -4664,6 +5855,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const repairAllJournalEntries = (): number => {
+    if (!checkStorePermission('journal.post', 'فحص وإصلاح القيود')) return 0;
     const beforeCount = data.tables.journalEntries.length;
     setData(prev => {
       const repaired = sanitizeAndReconcileJournalEntries(prev, { forceRestoreMissing: true });
@@ -4690,6 +5882,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     reason?: string,
     options?: { reverseLinkedOperation?: boolean; refundToWallet?: boolean }
   ) => {
+    assertStorePermission('journal.reverse', 'عكس قيد يومية');
     const entry = journalEntries.find(j => j.id === id);
     if (!entry) throw new Error('القيد غير موجود');
 
@@ -4997,6 +6190,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   // Chart of Accounts (دليل شجرة الحسابات)
   const addChartAccount = (acc: Omit<ChartAccount, 'id' | 'createdAt'>) => {
+    assertStorePermission('journal.post', 'إضافة حساب في شجرة الحسابات');
     const id = Date.now();
     const newAcc: ChartAccount = {
       ...acc,
@@ -5060,6 +6254,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const updateChartAccount = (acc: ChartAccount) => {
+    if (!checkStorePermission('journal.post', 'تعديل حساب في شجرة الحسابات')) return;
     setData(prev => {
       const auditEntry = createAuditEntry({
         action: 'UPDATE',
@@ -5081,6 +6276,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const deleteChartAccount = (id: number) => {
+    if (!checkStorePermission('journal.post', 'حذف حساب من شجرة الحسابات')) return false;
     const acc = chartAccounts.find(a => a.id === id);
     if (acc?.isSystem) {
       showNotification('لا يمكن حذف الحسابات النظامية الأساسية', 'warning');
@@ -5111,7 +6307,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   // PHASE 4: FISCAL PERIODS, YEAR-END CLOSING & RECONCILIATION ENGINE
   // ==============================================================
 
-  const closeFiscalPeriod = (periodId: number, performedBy = 'المحاسب المعتمد') => {
+  const closeFiscalPeriod = (periodId: number) => {
+    if (!checkStorePermission('journal.post', 'إقفال فترة مالية')) return;
     const targetPeriod = fiscalPeriods.find(p => p.id === periodId);
     if (!targetPeriod) {
       showNotification('الفترة المالية غير موجودة', 'error');
@@ -5137,8 +6334,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         entityLabel: targetPeriod.periodName,
         description: `تم إغلاق الفترة المالية: ${targetPeriod.periodName} وحظر الترحيل إليها مؤقتاً`,
         previousValue: JSON.stringify({ status: targetPeriod.status }),
-        newValue: JSON.stringify({ status: 'closed', closedAt: new Date().toISOString() }),
-        performedByOverride: performedBy !== 'المحاسب المعتمد' ? performedBy : undefined
+        newValue: JSON.stringify({ status: 'closed', closedAt: new Date().toISOString() })
       });
 
       return {
@@ -5154,7 +6350,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     showNotification(`تم إغلاق الفترة المالية (${targetPeriod.periodName}) بنجاح.`, 'success');
   };
 
-  const reopenFiscalPeriod = (periodId: number, reason = 'إعادة فتح إدارية للتدقيق', performedBy = 'مدير النظام') => {
+  const reopenFiscalPeriod = (periodId: number, reason = 'إعادة فتح إدارية للتدقيق') => {
+    if (!checkStorePermission('journal.reverse', 'إعادة فتح فترة مالية')) return;
     const targetPeriod = fiscalPeriods.find(p => p.id === periodId);
     if (!targetPeriod) {
       showNotification('الفترة المالية غير موجودة', 'error');
@@ -5180,8 +6377,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         entityLabel: targetPeriod.periodName,
         description: `إعادة فتح الفترة المالية: ${targetPeriod.periodName}. السبب: ${reason}`,
         previousValue: JSON.stringify({ status: targetPeriod.status }),
-        newValue: JSON.stringify({ status: 'open', reason }),
-        performedByOverride: performedBy !== 'مدير النظام' ? performedBy : undefined
+        newValue: JSON.stringify({ status: 'open', reason })
       });
 
       return {
@@ -5197,7 +6393,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     showNotification(`تمت إعادة فتح الفترة المالية (${targetPeriod.periodName}) بنجاح.`, 'success');
   };
 
-  const lockFiscalPeriod = (periodId: number, performedBy = 'مدير التدقيق العام') => {
+  const lockFiscalPeriod = (periodId: number) => {
+    if (!checkStorePermission('journal.reverse', 'قفل فترة مالية نهائياً')) return;
     const targetPeriod = fiscalPeriods.find(p => p.id === periodId);
     if (!targetPeriod) {
       showNotification('الفترة المالية غير موجودة', 'error');
@@ -5219,8 +6416,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         entityLabel: targetPeriod.periodName,
         description: `تم قفل الفترة المالية نهائياً: ${targetPeriod.periodName} وتأمينها رقابياً من أي تعديل`,
         previousValue: JSON.stringify({ status: targetPeriod.status }),
-        newValue: JSON.stringify({ status: 'locked' }),
-        performedByOverride: performedBy !== 'مدير التدقيق العام' ? performedBy : undefined
+        newValue: JSON.stringify({ status: 'locked' })
       });
 
       return {
@@ -5236,7 +6432,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     showNotification(`تم قفل الفترة المالية (${targetPeriod.periodName}) نهائياً وتأمينها.`, 'warning');
   };
 
-  const closeFiscalYear = (yearId: number, performedBy = 'المحاسب المالي المعتمد') => {
+  const closeFiscalYear = (yearId: number) => {
+    assertStorePermission('journal.reverse', 'إقفال السنة المالية');
+    const actor = getActiveActorInfo();
     const targetYear = fiscalYears.find(y => y.id === yearId || y.year === yearId);
     const yearNumber = targetYear ? targetYear.year : yearId;
 
@@ -5249,7 +6447,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       fiscalYear: yearNumber,
       entries: journalEntries,
       chartAccounts,
-      performedByName: performedBy
+      performedByName: actor.performedBy
     });
 
     setData(prev => {
@@ -5275,8 +6473,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           totalRevenue: closingResult.totalRevenue,
           totalExpense: closingResult.totalExpense,
           closedAccountsCount: closingResult.closedAccountsCount
-        }),
-        performedByOverride: performedBy !== 'المحاسب المالي المعتمد' ? performedBy : undefined
+        })
       });
 
       return {
@@ -5321,18 +6518,20 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const generateCustomerAdjustingEntry = (customerId: number, adjustmentAmount: number, reason?: string) => {
+    assertStorePermission('journal.post', 'إنشاء قيد تسوية للعميل');
     const customer = customers.find(c => c.id === customerId);
     if (!customer) {
       showNotification('العميل غير موجود لتوليد قيد التسوية', 'error');
       throw new Error('العميل غير موجود');
     }
 
+    const actor = getActiveActorInfo();
     const adjEntry = generateAdjustingEntryForCustomer({
       customer,
       operationalBalance: getCustomerBalance(customerId),
       ledgerBalance: getCustomerBalance(customerId) - adjustmentAmount,
       difference: adjustmentAmount,
-      performedByName: 'المحاسب المعتمد'
+      performedByName: actor.performedBy
     });
 
     if (reason) {
@@ -5365,6 +6564,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const reconcileAllCustomerBalances = (): number => {
+    if (!checkStorePermission('journal.post', 'تسوية أرصدة العملاء')) return 0;
     const recon = reconcileCustomerBalances(customers, orders, payments, journalEntries);
     const mismatched = recon.items.filter(i => !i.isReconciled && Math.abs(i.difference) > 0.01);
     if (mismatched.length === 0) {
@@ -5375,6 +6575,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const newEntries: JournalEntry[] = [];
     const newLines: JournalLine[] = [];
     const newAuditLogs: AuditLog[] = [];
+    const actor = getActiveActorInfo();
 
     for (const item of mismatched) {
       const cust = customers.find(c => c.id === item.customerId);
@@ -5385,7 +6586,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         operationalBalance: item.operationalBalance,
         ledgerBalance: item.ledgerBalance,
         difference: item.difference,
-        performedByName: 'مركز التسوية الآلية'
+        performedByName: actor.performedBy
       });
 
       newEntries.push(adj);
@@ -5423,6 +6624,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     amount: number,
     notes?: string
   ) => {
+    if (!checkStorePermission('payments.edit', 'تحويل بين الحسابات')) return;
     const fromId = Number(fromAccountId);
     const toId = Number(toAccountId);
     const numAmount = Math.max(0, Number(amount) || 0);
@@ -5529,6 +6731,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     transactionDate?: string;
     notes?: string;
   }): FinancialTransaction => {
+    assertStorePermission('payments.edit', 'تسجيل حركة مالية على الحساب');
     const targetAccountId = Number(params.accountId);
     const numAmount = Math.max(0, Number(params.amount) || 0);
     const acc = accounts.find(a => Number(a.id) === targetAccountId);
@@ -5638,6 +6841,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const addAccount = (accountData: Omit<Account, 'id' | 'createdAt'>): Account => {
+    assertStorePermission('settings.manage', 'إضافة حساب مالي / محفظة');
     const newId = Date.now();
     const newAcc: Account = {
       ...accountData,
@@ -5702,6 +6906,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const updateAccount = (account: Account) => {
+    if (!checkStorePermission('settings.manage', 'تعديل بيانات حساب مالي')) return;
     setData(prev => {
       const auditEntry = createAuditEntry({
         action: 'UPDATE',
@@ -5722,6 +6927,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const reconcileAccountBalance = (accountId: number, targetBalance: number, notes?: string) => {
+    if (!checkStorePermission('payments.edit', 'تسوية رصيد حساب مالي')) return;
     const acc = accounts.find(a => Number(a.id) === Number(accountId));
     if (!acc) return;
 
@@ -5766,6 +6972,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const reconcileAllAccountsBalances = (adjustments: { accountId: number; targetBalance: number }[], notes?: string) => {
+    if (!checkStorePermission('payments.edit', 'تسوية أرصدة كافة الحسابات المالية')) return;
     if (!adjustments || adjustments.length === 0) return;
 
     const adjustmentsMap = new Map<number, number>();
@@ -5826,6 +7033,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     orderIds?: number[];
     updateOrderStatusToShipped?: boolean;
   }) => {
+    if (!checkStorePermission('orders.edit', 'إضافة شحنة')) return;
     const targetAccountId = Number(s.accountId);
     const numCost = Math.max(0, Number(s.shippingCost) || 0);
     const acc = accounts.find(a => Number(a.id) === targetAccountId);
@@ -5939,6 +7147,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const updateShipmentStatus = (id: number, status: Shipment['status']) => {
+    if (!checkStorePermission('orders.edit', 'تحديث حالة الشحنة')) return;
     setData(prev => ({
       ...prev,
       tables: {
@@ -5951,6 +7160,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const updateShipment = (shipment: Shipment) => {
+    if (!checkStorePermission('orders.edit', 'تعديل بيانات شحنة')) return;
     const targetAccountId = Number(shipment.accountId);
     const numCost = Math.max(0, Number(shipment.shippingCost) || 0);
     const acc = accounts.find(a => Number(a.id) === targetAccountId);
@@ -6106,6 +7316,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const deleteShipment = (id: number) => {
+    if (!checkStorePermission('orders.cancel', 'حذف شحنة')) return;
     const shipmentToDelete = (data.tables.shipments || []).find(s => s.id === id);
     if (!shipmentToDelete) return;
 
@@ -6152,6 +7363,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const addOtherReceivable = (rec: Omit<OtherReceivable, 'id' | 'createdAt' | 'status'>) => {
+    if (!checkStorePermission('payments.edit', 'إضافة ذمم مدينة أخرى')) return;
     const id = Date.now();
     const newRec: OtherReceivable = {
       ...rec,
@@ -6227,6 +7439,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const settleReceivable = (id: number, accountId: number, paymentAmount?: number, paymentNotes?: string) => {
+    if (!checkStorePermission('payments.create', 'تسوية ذمم أخرى')) return;
     const rec = (otherReceivables || []).find(r => r.id === id);
     if (!rec) return;
 
@@ -6333,6 +7546,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       notes?: string;
     }[];
   }): InstallmentPlan => {
+    assertStorePermission('orders.edit', 'إنشاء خطة أقساط');
     const cust = customers.find(c => c.id === planInput.customerId);
     const ord = planInput.orderId ? orders.find(o => o.id === planInput.orderId) : null;
     const planId = Date.now();
@@ -6493,6 +7707,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       notes?: string;
     }
   ) => {
+    if (!checkStorePermission('payments.create', 'سداد قسط')) return;
     const plans = data.tables.installmentPlans || [];
     const plan = plans.find(p => p.id === planId);
     if (!plan) return;
@@ -6632,6 +7847,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const deleteInstallmentPlan = (planId: number) => {
+    if (!checkStorePermission('orders.cancel', 'حذف خطة أقساط')) return;
     setData(prev => ({
       ...prev,
       tables: {
@@ -6643,6 +7859,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const cancelInstallmentPlan = (planId: number) => {
+    if (!checkStorePermission('orders.cancel', 'إلغاء خطة أقساط')) return;
     setData(prev => ({
       ...prev,
       tables: {
@@ -6661,6 +7878,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   // Couriers Implementation (نظام الموصلين ومناديب التوصيل)
   const addCourier = (courierInput: Omit<Courier, 'id' | 'code' | 'createdAt' | 'currentCustodyBalance' | 'deliveredOrdersCount'>): Courier => {
+    assertStorePermission('orders.edit', 'إضافة موصل جديد');
     const id = Date.now();
     const count = (data.tables.couriers?.length || 0) + 1;
     const code = `DLV-${String(count).padStart(2, '0')}`;
@@ -6687,6 +7905,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const updateCourier = (updated: Courier) => {
+    if (!checkStorePermission('orders.edit', 'تعديل بيانات موصل')) return;
     setData(prev => {
       const updatedCouriers = (prev.tables.couriers || []).map(c => c.id === updated.id ? updated : c);
       const updatedDeliveryOrders = (prev.tables.deliveryOrders || []).map(d =>
@@ -6706,6 +7925,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const deleteCourier = (id: number) => {
+    if (!checkStorePermission('orders.cancel', 'حذف موصل')) return;
     const courier = (data.tables.couriers || []).find(c => c.id === id);
     setData(prev => {
       const updatedCouriers = (prev.tables.couriers || []).filter(c => c.id !== id);
@@ -6726,6 +7946,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const clearCourierCustody = (courierId: number, reason?: string) => {
+    if (!checkStorePermission('payments.edit', 'تصفية عهدة موصل')) return;
     const courier = (data.tables.couriers || []).find(c => c.id === courierId);
     if (!courier) return;
     const oldBalance = Number(courier.currentCustodyBalance) || 0;
@@ -6761,6 +7982,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const clearAllCourierCustodies = (reason?: string) => {
+    if (!checkStorePermission('payments.edit', 'تصفية عهد جميع الموصلين')) return;
     setData(prev => {
       let totalAmountCleared = 0;
       const updatedCouriers = (prev.tables.couriers || []).map(c => {
@@ -6799,6 +8021,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   // Workers Operations
   const addWorker = (workerInput: Omit<Worker, 'id' | 'createdAt'>): Worker => {
+    assertStorePermission('settings.manage', 'إضافة عامل جديد');
     const id = Date.now();
     const newWorker: Worker = {
       ...workerInput,
@@ -6821,6 +8044,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const updateWorker = (updated: Worker) => {
+    if (!checkStorePermission('settings.manage', 'تعديل بيانات عامل')) return;
     setData(prev => ({
       ...prev,
       tables: {
@@ -6833,6 +8057,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const deleteWorker = (id: number) => {
+    if (!checkStorePermission('settings.manage', 'حذف عامل')) return;
     const target = (data.tables.workers || []).find(w => w.id === id);
     setData(prev => ({
       ...prev,
@@ -6854,6 +8079,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     description?: string;
     notes?: string;
   }) => {
+    if (!checkStorePermission('expenses.create', 'تسجيل صرفية عامل')) return;
     const desc = params.description || `صرفية ${params.category} للعامل ${params.workerName}`;
     addExpense({
       category: params.category,
@@ -6872,6 +8098,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     orderIds: number[];
     notes?: string;
   }): DeliveryTrip => {
+    assertStorePermission('orders.edit', 'إنشاء رحلة توصيل');
     const courier = (data.tables.couriers || []).find(c => c.id === tripData.courierId);
     const tripId = Date.now();
     const tripNumber = `TRIP-${Date.now().toString().slice(-6)}`;
@@ -6968,6 +8195,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       notes?: string;
     }
   ) => {
+    if (!checkStorePermission('payments.create', 'تسوية رحلة توصيل')) return;
     const trip = (data.tables.deliveryTrips || []).find(t => t.id === tripId);
     if (!trip) return;
 
@@ -7153,6 +8381,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const cancelDeliveryTrip = (tripId: number) => {
+    if (!checkStorePermission('orders.cancel', 'إلغاء رحلة توصيل')) return;
     const trip = (data.tables.deliveryTrips || []).find(t => t.id === tripId);
     if (!trip || trip.status === 'settled') return;
 
@@ -7193,6 +8422,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const deleteDeliveryTrip = (tripId: number) => {
+    if (!checkStorePermission('orders.cancel', 'حذف رحلة توصيل')) return;
     const trip = (data.tables.deliveryTrips || []).find(t => t.id === tripId);
     cancelDeliveryTrip(tripId);
     const deleteAudit = createAuditEntry({
@@ -7234,6 +8464,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     walletReference?: string;
     notes?: string;
   }): DeliveryOrder => {
+    assertStorePermission('orders.edit', 'إنشاء طلب توصيل');
     const courier = couriers.find(c => c.id === orderData.courierId);
     const id = Date.now();
     const deliveryNumber = `DLV-${Date.now().toString().slice(-6)}`;
@@ -7334,6 +8565,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       deliveryFee?: number;
     }
   ) => {
+    if (!checkStorePermission('orders.edit', 'تحديث حالة طلب التوصيل')) return;
     const delivery = deliveryOrders.find(d => d.id === deliveryId);
     if (!delivery) return;
 
@@ -7468,6 +8700,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const updateDeliveryOrder = (updated: DeliveryOrder) => {
+    if (!checkStorePermission('orders.edit', 'تعديل طلب توصيل')) return;
     const courier = couriers.find(c => c.id === updated.courierId);
     const enrichedOrder: DeliveryOrder = {
       ...updated,
@@ -7486,6 +8719,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const deleteDeliveryOrder = (deliveryId: number) => {
+    if (!checkStorePermission('orders.cancel', 'حذف طلب توصيل')) return;
     const delivery = (data.tables.deliveryOrders || []).find(d => d.id === deliveryId);
     if (!delivery) return;
 
@@ -7518,6 +8752,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const deleteDeliveryCashCollection = (collectionId: number) => {
+    if (!checkStorePermission('payments.reverse', 'حذف تحصيل نقدي من موصل')) return;
     const coll = (data.tables.deliveryCashCollections || []).find(c => c.id === collectionId);
     if (!coll) return;
 
@@ -7534,6 +8769,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const recordDeliveryCashToCourier = (deliveryId: number, notes?: string) => {
+    if (!checkStorePermission('payments.create', 'تسجيل تحصيل نقدي مع الموصل')) return;
     const delivery = deliveryOrders.find(d => d.id === deliveryId);
     if (!delivery) return;
 
@@ -7595,6 +8831,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     transferDate?: string;
     notes?: string;
   }) => {
+    if (!checkStorePermission('payments.create', 'تسجيل تحويل محفظة للتوصيل')) return;
     const delivery = deliveryOrders.find(d => d.id === params.deliveryId);
     if (!delivery) return;
 
@@ -7686,6 +8923,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     receivedDate?: string;
     notes?: string;
   }): DeliveryCashCollection => {
+    assertStorePermission('payments.create', 'استلام نقد من موصل');
     const courier = (data.tables.couriers || []).find(c => c.id === params.courierId);
     const amount = Number(params.amount) || 0;
     const nowStr = new Date().toISOString();
@@ -7806,6 +9044,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     referenceNumber?: string;
     notes?: string;
   }): CourierSettlement => {
+    assertStorePermission('payments.create', 'تسوية مستحقات موصل');
     const courier = (data.tables.couriers || []).find(c => c.id === params.courierId);
     const wallet = accounts.find(a => a.id === params.walletId);
     const amount = Number(params.amount) || 0;
@@ -7920,6 +9159,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const cancelCourierSettlement = (settlementId: number, reason?: string) => {
+    if (!checkStorePermission('payments.reverse', 'إلغاء تسوية موصل')) return;
     const settlement = (data.tables.courierSettlements || []).find(s => s.id === settlementId);
     if (!settlement || settlement.status === 'cancelled') return;
 
@@ -7971,21 +9211,32 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     showNotification(`تم إلغاء التسوية واسترجاع المبلغ للمحفظة بنجاح`, 'success');
   };
 
-  // Audit Log Action
+  // Audit Log Action — strictly enforces authenticated actor identity (ignores any client-passed actor/performedBy spoofing)
   const addAuditLog = (
     action: string,
     entityType: string,
     description: string,
     entityId?: number | string | null,
-    extra?: Partial<AuditLog>
+    extra?: Partial<AuditLog>,
+    options?: { skipCloudSync?: boolean }
   ) => {
     const newLog = createAuditEntry({
-      ...extra,
+      entityLabel: extra?.entityLabel,
+      notes: extra?.notes,
+      oldValue: extra?.oldValue,
+      previousValue: extra?.previousValue,
+      newValue: extra?.newValue,
+      beforeData: extra?.beforeData,
+      afterData: extra?.afterData,
+      metadata: extra?.metadata,
       action,
       entityType,
       description,
       entityId: entityId ?? null
     });
+    if (options?.skipCloudSync) {
+      skipCloudPushThisUpdateRef.current = true;
+    }
     setData(prev => ({
       ...prev,
       tables: {
@@ -7997,6 +9248,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   // Marketing Campaign Actions
   const addMarketingCampaign = (campaignData: Omit<MarketingCampaign, 'id' | 'campaignNumber' | 'actualSpend' | 'createdAt'>) => {
+    if (!checkStorePermission('orders.edit', 'إضافة حملة تسويقية')) return;
     const id = Date.now();
     const campaignNumber = `CMP-${String((marketingCampaigns.length || 0) + 1).padStart(3, '0')}`;
     const newCampaign: MarketingCampaign = {
@@ -8017,6 +9269,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const updateMarketingCampaign = (campaign: MarketingCampaign) => {
+    if (!checkStorePermission('orders.edit', 'تعديل حملة تسويقية')) return;
     setData(prev => ({
       ...prev,
       tables: {
@@ -8028,6 +9281,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const deleteMarketingCampaign = (id: number) => {
+    if (!checkStorePermission('orders.cancel', 'حذف حملة تسويقية')) return;
     const target = marketingCampaigns.find(c => c.id === id);
     setData(prev => ({
       ...prev,
@@ -8043,6 +9297,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   // Marketing Channel Actions
   const addMarketingChannel = (channelData: Omit<MarketingChannel, 'id' | 'createdAt'>) => {
+    if (!checkStorePermission('orders.edit', 'إضافة قناة تسويقية')) return;
     const id = Date.now();
     const newChannel: MarketingChannel = {
       ...channelData,
@@ -8060,6 +9315,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const updateMarketingChannel = (channel: MarketingChannel) => {
+    if (!checkStorePermission('orders.edit', 'تعديل قناة تسويقية')) return;
     setData(prev => ({
       ...prev,
       tables: {
@@ -8072,6 +9328,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   // Discount Codes Actions
   const addDiscountCode = (codeData: Omit<DiscountCode, 'id' | 'usageCount' | 'createdAt'>) => {
+    if (!checkStorePermission('orders.edit', 'إضافة كود خصم')) return;
     const id = Date.now();
     const newCode: DiscountCode = {
       ...codeData,
@@ -8090,6 +9347,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const updateDiscountCode = (code: DiscountCode) => {
+    if (!checkStorePermission('orders.edit', 'تعديل كود خصم')) return;
     setData(prev => ({
       ...prev,
       tables: {
@@ -8102,6 +9360,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   // Marketing Budget Actions
   const addMarketingBudget = (budgetData: Omit<MarketingBudget, 'id' | 'createdAt'>) => {
+    if (!checkStorePermission('orders.edit', 'إضافة ميزانية تسويق')) return;
     const id = Date.now();
     const newBudget: MarketingBudget = {
       ...budgetData,
@@ -8119,6 +9378,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const updateMarketingBudget = (budget: MarketingBudget) => {
+    if (!checkStorePermission('orders.edit', 'تعديل ميزانية تسويق')) return;
     setData(prev => ({
       ...prev,
       tables: {
@@ -8131,6 +9391,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   // Referral Actions
   const addReferral = (refData: Omit<Referral, 'id' | 'referralNumber' | 'createdAt'>) => {
+    if (!checkStorePermission('orders.edit', 'تسجيل إحالة عميل')) return;
     const id = Date.now();
     const referralNumber = `REF-${String((referrals.length || 0) + 1).padStart(3, '0')}`;
     const referrer = customers.find(c => c.id === refData.referrerCustomerId);
@@ -8155,6 +9416,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const updateReferralStatus = (id: number, status: Referral['status'], approveReward?: boolean) => {
+    if (!checkStorePermission('orders.edit', 'تحديث حالة إحالة عميل')) return;
     setData(prev => ({
       ...prev,
       tables: {
@@ -8198,6 +9460,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     orderIds: number[];
     notes?: string;
   }) => {
+    if (!checkStorePermission('orders.create', 'إنشاء دفعة شراء')) return;
     const batchId = Date.now();
     const batchNumber = `PB-${new Date().getFullYear()}-${String((purchaseBatches.length || 0) + 1).padStart(3, '0')}`;
     const purchaseCost = Number(batchData.purchaseCost) || 0;
@@ -8476,6 +9739,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     orderIds?: number[];
     notes?: string | null;
   }) => {
+    if (!checkStorePermission('orders.edit', 'تعديل دفعة شراء')) return;
     setData(prev => {
       const existing = (prev.tables.purchaseBatches || []).find(b => b.id === id);
       if (!existing) return prev;
@@ -8770,6 +10034,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     paymentDate?: string;
     notes?: string;
   }) => {
+    if (!checkStorePermission('payments.create', 'سداد متبقي دفعة شراء')) return;
     const batch = purchaseBatches.find(b => Number(b.id) === Number(batchId));
     if (!batch) {
       throw new Error('لم يتم العثور على دفعة الشراء المحددة.');
@@ -8908,6 +10173,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const cancelPurchaseBatch = (id: number) => {
+    if (!checkStorePermission('orders.cancel', 'إلغاء دفعة شراء')) return;
     setData(prev => {
       const target = (prev.tables.purchaseBatches || []).find(b => b.id === id);
       if (!target) return prev;
@@ -9031,6 +10297,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const deletePurchaseBatch = (id: number) => {
+    if (!checkStorePermission('orders.cancel', 'حذف دفعة شراء')) return;
     setData(prev => {
       const target = (prev.tables.purchaseBatches || []).find(b => b.id === id);
       const batchOrderIds = target?.orderIds || [];
@@ -9089,6 +10356,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const updateSetting = (key: string, value: string) => {
+    if (!checkStorePermission('settings.manage', 'تحديث إعدادات النظام')) return;
     setData(prev => {
       const existing = prev.tables.appSettings.find(s => s.settingKey === key);
       let updatedSettings: AppSetting[];
@@ -9121,7 +10389,55 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     });
   };
 
-  const restoreCompleteInitialData = () => {
+  const authorizeSensitiveActionOnServer = async (
+    action: 'purge_all' | 'import_backup' | 'restore_backup'
+  ): Promise<{ ok: boolean; grantToken?: string; message?: string }> => {
+    const authSess = getAuthSession();
+    if (!authSess?.token) {
+      const msg = 'يتطلب تنفيذ هذه العملية الحساسة تسجيل دخول موثق عبر الخادم.';
+      showNotification(msg, 'error');
+      return { ok: false, message: msg };
+    }
+    if (typeof fetch !== 'function') {
+      const msg = 'خدمة التحقق الخادمي غير متاحة لتفويض العملية الحساسة.';
+      showNotification(msg, 'error');
+      return { ok: false, message: msg };
+    }
+    try {
+      const res = await fetch('/api/auth/authorize-sensitive', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...getAuthHeaders()
+        },
+        body: JSON.stringify({ action })
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.authorized || !json?.grantToken) {
+        const msg =
+          json?.message ||
+          (res.status === 401
+            ? 'انتهت جلسة الخادم — يرجى إعادة تسجيل الدخول.'
+            : 'رفض الخادم تفويض هذه العملية الحساسة لهذا الدور.');
+        showNotification(msg, 'error');
+        return { ok: false, message: msg };
+      }
+      return { ok: true, grantToken: String(json.grantToken) };
+    } catch {
+      const msg = 'تعذر الوصول إلى الخادم للتحقق من تفويض العملية الحساسة.';
+      showNotification(msg, 'error');
+      return { ok: false, message: msg };
+    }
+  };
+
+  const restoreCompleteInitialData = async (): Promise<{ success: boolean; message: string }> => {
+    if (!checkStorePermission('backup.restore', 'استعادة البيانات السحابية')) {
+      return { success: false, message: getPermissionDeniedMessage('استعادة البيانات السحابية') };
+    }
+    const serverAuth = await authorizeSensitiveActionOnServer('restore_backup');
+    if (!serverAuth.ok) {
+      return { success: false, message: serverAuth.message || 'فشل التفويض الخادمي.' };
+    }
     try {
       if (typeof window !== 'undefined' && window.localStorage) {
         localStorage.removeItem('topstore_pending_sync_v1');
@@ -9131,17 +10447,187 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     baseSnapshotRef.current = null;
     lastAppliedCloudRevRef.current = 0;
     void applyAndReconcileCloud();
-    showNotification('جارٍ سحب واعتماد أحدث نسخة كاملة من قاعدة البيانات السحابية Cloud Firestore...', 'success');
+    const msg = 'جارٍ سحب واعتماد أحدث نسخة كاملة من قاعدة البيانات السحابية Cloud Firestore...';
+    showNotification(msg, 'success');
+    return { success: true, message: msg };
   };
 
-  const purgeAllDataToEmpty = () => {
+  const validateBackupIntegrity = (raw: any): { ok: boolean; message?: string } => {
+    if (!raw || typeof raw !== 'object' || !raw.tables || typeof raw.tables !== 'object' || Array.isArray(raw.tables)) {
+      return { ok: false, message: 'الملف ليس بنية نسخة احتياطية صالحة لـ TOP STORE' };
+    }
+    const tables = raw.tables;
+    const requiredArrays = ['customers', 'accounts', 'orders', 'payments', 'journalEntries'] as const;
+    for (const key of requiredArrays) {
+      if (!Array.isArray(tables[key])) {
+        return { ok: false, message: `بنية النسخة الاحتياطية غير مكتملة: الجدول "${key}" غير صالح.` };
+      }
+    }
+    const optionalArrays = ['expenses', 'financialTransactions', 'journalLines'] as const;
+    for (const key of optionalArrays) {
+      if (key in tables && !Array.isArray(tables[key])) {
+        return { ok: false, message: `الجدول "${key}" في النسخة الاحتياطية غير صالح.` };
+      }
+    }
+
+    const entries: JournalEntry[] = tables.journalEntries;
+    let totalDebit = 0;
+    let totalCredit = 0;
+
+    for (const je of entries) {
+      if (!je || typeof je !== 'object') {
+        return { ok: false, message: 'تم رفض الاستيراد: يوجد قيد يومية تالف داخل النسخة الاحتياطية.' };
+      }
+      if (!isEntryActiveInLedger(je, entries)) continue;
+      const lines = Array.isArray(je.lines) ? je.lines : [];
+      let entryDebit = 0;
+      let entryCredit = 0;
+      for (const line of lines) {
+        const amt = Number(line?.amount);
+        if (!Number.isFinite(amt) || amt < 0) {
+          return { ok: false, message: `تم رفض الاستيراد: مبلغ غير صالح في القيد #${je.entryNumber || je.id}` };
+        }
+        if (line?.side === 'debit') entryDebit += amt;
+        else if (line?.side === 'credit') entryCredit += amt;
+      }
+      if (Math.abs(entryDebit - entryCredit) > 0.01 || !isJournalEntryBalanced({ ...je, lines })) {
+        return {
+          ok: false,
+          message: `تم رفض الاستيراد: القيد #${je.entryNumber || je.id} غير متوازن (المدين ${entryDebit} ≠ الدائن ${entryCredit}).`
+        };
+      }
+      totalDebit += entryDebit;
+      totalCredit += entryCredit;
+    }
+
+    if (Math.abs(totalDebit - totalCredit) > 0.01) {
+      return {
+        ok: false,
+        message: `تم رفض الاستيراد: عدم توازن دفتر اليومية الكلي (المدين ${totalDebit} ≠ الدائن ${totalCredit}).`
+      };
+    }
+
+    return { ok: true };
+  };
+
+  const captureSafetyPreSnapshot = (
+    reason: string,
+    sourceState: TopStoreBackup,
+    actionGrant?: string
+  ): SafetyPreSnapshotInfo | null => {
+    try {
+      const cloned: TopStoreBackup = JSON.parse(JSON.stringify(sourceState));
+      const serialized = JSON.stringify(cloned);
+      const info: SafetyPreSnapshotInfo = {
+        savedAt: new Date().toISOString(),
+        reason,
+        customersCount: cloned.tables.customers?.length || 0,
+        ordersCount: cloned.tables.orders?.length || 0,
+        journalEntriesCount: cloned.tables.journalEntries?.length || 0,
+        checksum: deterministicStringHash(serialized)
+      };
+      if (typeof window !== 'undefined' && window.localStorage) {
+        // Strip derived journalLines from safety snapshot copy in localStorage to stay comfortably under 5MB cap
+        const compactClone: TopStoreBackup = {
+          ...cloned,
+          tables: { ...cloned.tables, journalLines: [] }
+        };
+        try {
+          localStorage.setItem(SAFETY_SNAPSHOT_STORAGE_KEY, JSON.stringify({ info, snapshot: compactClone }));
+        } catch {
+          // Non-fatal if browser storage full; server snapshot persists below
+        }
+      }
+      setSafetyPreSnapshotInfo(info);
+
+      // Persist server-side safety snapshot using the verified server-issued action grant
+      if (typeof fetch === 'function' && getAuthSession()?.token && actionGrant) {
+        fetch('/api/backup/snapshot', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...getAuthHeaders(),
+            'x-sensitive-grant': actionGrant
+          },
+          body: JSON.stringify({ snapshot: cloned, reason, actionGrant })
+        }).catch(() => {});
+      }
+
+      return info;
+    } catch (e) {
+      console.warn('Could not capture safety pre-snapshot:', e);
+      return null;
+    }
+  };
+
+  const restoreSafetyPreSnapshot = async (): Promise<{ success: boolean; message: string }> => {
+    if (!checkStorePermission('backup.restore', 'استعادة نقطة الأمان السابقة')) {
+      return { success: false, message: getPermissionDeniedMessage('استعادة نقطة الأمان السابقة') };
+    }
+    try {
+      if (typeof window === 'undefined' || !window.localStorage) {
+        return { success: false, message: 'التخزين المحلي غير متاح.' };
+      }
+      const raw = localStorage.getItem(SAFETY_SNAPSHOT_STORAGE_KEY);
+      if (!raw) {
+        return { success: false, message: 'لا توجد نقطة أمان محفوظة للاستعادة.' };
+      }
+      const parsed = JSON.parse(raw);
+      const snapshot = parsed?.snapshot as TopStoreBackup | undefined;
+      const validation = validateBackupIntegrity(snapshot);
+      if (!validation.ok || !snapshot) {
+        return { success: false, message: validation.message || 'نقطة الأمان المحفوظة غير صالحة.' };
+      }
+
+      const serverAuth = await authorizeSensitiveActionOnServer('restore_backup');
+      if (!serverAuth.ok || !serverAuth.grantToken) {
+        return { success: false, message: serverAuth.message || 'رفض الخادم استعادة نقطة الأمان.' };
+      }
+
+      const nextRev = Math.max(Date.now(), Number(data.cloudRevision || 0) + 1, Number(snapshot.cloudRevision || 0));
+      const restoreLog = createAuditEntry({
+        action: 'RESTORE_SAFETY_SNAPSHOT',
+        entityType: 'system',
+        description: `استعادة نقطة الأمان (${parsed?.info?.reason || 'safety'}) — ${snapshot.tables.customers?.length || 0} عميل، ${snapshot.tables.orders?.length || 0} طلب`
+      });
+      const restoredState: TopStoreBackup = {
+        ...snapshot,
+        cloudRevision: nextRev,
+        tables: {
+          ...snapshot.tables,
+          auditLogs: [restoreLog, ...(snapshot.tables.auditLogs || [])]
+        }
+      };
+
+      setData(restoredState);
+      writeSafeStoreToLocalStorage(STORAGE_KEY, restoredState);
+      persistLocalMirror(restoredState, nextRev, { forceMirror: true, actionGrant: serverAuth.grantToken });
+      showNotification('تمت استعادة البيانات من نقطة الأمان بنجاح.', 'success');
+      return { success: true, message: 'تمت استعادة نقطة الأمان السابقة بنجاح.' };
+    } catch {
+      return { success: false, message: 'تعذر قراءة أو استعادة نقطة الأمان المحلية.' };
+    }
+  };
+
+  const purgeAllDataToEmpty = async (): Promise<{ success: boolean; message: string }> => {
+    if (!checkStorePermission('backup.restore', 'تصفير كافة بيانات النظام')) {
+      return { success: false, message: getPermissionDeniedMessage('تصفير كافة بيانات النظام') };
+    }
+    const serverAuth = await authorizeSensitiveActionOnServer('purge_all');
+    if (!serverAuth.ok || !serverAuth.grantToken) {
+      return { success: false, message: serverAuth.message || 'رفض الخادم عملية تصفير البيانات.' };
+    }
+
+    captureSafetyPreSnapshot('pre_purge', data, serverAuth.grantToken);
+    const nextRev = Math.max(Date.now(), Number(data.cloudRevision || 0) + 1);
     const purgeLog = createAuditEntry({
       action: 'PURGE',
       entityType: 'system',
-      description: 'تصفير كافة الحركات والطلبات والقيود في النظام'
+      description: 'تصفير كافة الحركات والطلبات والقيود في النظام (تم حفظ نقطة أمان قابلة للاستعادة)'
     });
     const emptyData: TopStoreBackup = {
       ...INITIAL_DATA,
+      cloudRevision: nextRev,
       createdAt: new Date().toISOString(),
       tables: {
         ...INITIAL_DATA.tables,
@@ -9166,40 +10652,97 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     } catch (e) {
       console.error('Failed to save empty data to storage', e);
     }
-    showNotification('تم تصفير كافة الحركات والطلبات والقيود بنجاح', 'warning');
+    persistLocalMirror(emptyData, nextRev, { forceMirror: true, actionGrant: serverAuth.grantToken });
+    const msg = 'تم تصفير كافة الحركات والطلبات والقيود وحفظ نقطة أمان قابلة للاستعادة.';
+    showNotification(msg, 'warning');
+    return { success: true, message: msg };
   };
 
-  const clearAllData = () => {
-    restoreCompleteInitialData();
-  };
-
-  const resetToBackup = () => {
-    restoreCompleteInitialData();
-  };
-
-  const importBackup = (jsonContent: string): { success: boolean; message: string } => {
-    try {
-      const parsed = JSON.parse(jsonContent);
-      if (!parsed.tables || !parsed.tables.customers || !parsed.tables.accounts) {
-        return { success: false, message: 'الملف ليس بنية نسخة احتياطية صالحة لـ TOP STORE' };
-      }
-      const importLog = createAuditEntry({
-        action: 'IMPORT',
-        entityType: 'system',
-        description: `استيراد واسترجاع نسخة احتياطية (${parsed.tables.customers?.length || 0} عميل، ${parsed.tables.orders?.length || 0} طلب)`
-      });
-      const existingLogs = Array.isArray(parsed.tables.auditLogs) ? parsed.tables.auditLogs : [];
-      setData({
-        ...parsed,
-        tables: {
-          ...parsed.tables,
-          auditLogs: [importLog, ...existingLogs]
-        }
-      });
-      return { success: true, message: 'تم استرجاع النسخة الاحتياطية بنجاح!' };
-    } catch (err) {
-      return { success: false, message: 'حدث خطأ أثناء قراءة ملف JSON' };
+  const clearAllData = async (): Promise<{ success: boolean; message: string }> => {
+    if (!checkStorePermission('backup.restore', 'مسح وإعادة تهيئة البيانات')) {
+      return { success: false, message: getPermissionDeniedMessage('مسح وإعادة تهيئة البيانات') };
     }
+    return restoreCompleteInitialData();
+  };
+
+  const resetToBackup = async (): Promise<{ success: boolean; message: string }> => {
+    if (!checkStorePermission('backup.restore', 'إعادة ضبط النظام من النسخة الاحتياطية')) {
+      return { success: false, message: getPermissionDeniedMessage('إعادة ضبط النظام من النسخة الاحتياطية') };
+    }
+    return restoreCompleteInitialData();
+  };
+
+  const importBackup = async (jsonContent: string): Promise<{ success: boolean; message: string }> => {
+    if (!checkStorePermission('backup.restore', 'استيراد نسخة احتياطية')) {
+      return { success: false, message: getPermissionDeniedMessage('استيراد نسخة احتياطية') };
+    }
+    let parsed: any;
+    try {
+      parsed = JSON.parse(jsonContent);
+    } catch {
+      const errMsg = 'حدث خطأ أثناء قراءة ملف JSON';
+      showNotification(errMsg, 'error');
+      return { success: false, message: errMsg };
+    }
+
+    const validation = validateBackupIntegrity(parsed);
+    if (!validation.ok) {
+      const msg = validation.message || 'فشل التحقق من سلامة النسخة الاحتياطية.';
+      showNotification(msg, 'error');
+      return { success: false, message: msg };
+    }
+
+    const serverAuth = await authorizeSensitiveActionOnServer('import_backup');
+    if (!serverAuth.ok || !serverAuth.grantToken) {
+      return { success: false, message: serverAuth.message || 'رفض الخادم عملية استيراد النسخة الاحتياطية.' };
+    }
+
+    // Capture recoverable safety snapshot before applying imported state
+    captureSafetyPreSnapshot('pre_import', data, serverAuth.grantToken);
+
+    const nextRev = Math.max(Date.now(), Number(data.cloudRevision || 0) + 1, Number(parsed.cloudRevision || 0));
+    const importLog = createAuditEntry({
+      action: 'IMPORT',
+      entityType: 'system',
+      description: `استيراد واسترجاع نسخة احتياطية (${parsed.tables.customers?.length || 0} عميل، ${parsed.tables.orders?.length || 0} طلب)`
+    });
+    const existingLogs = Array.isArray(parsed.tables.auditLogs) ? parsed.tables.auditLogs : [];
+    const nextState: TopStoreBackup = {
+      ...parsed,
+      cloudRevision: nextRev,
+      tables: {
+        ...parsed.tables,
+        auditLogs: [importLog, ...existingLogs]
+      }
+    };
+    setData(nextState);
+    writeSafeStoreToLocalStorage(STORAGE_KEY, nextState);
+    persistLocalMirror(nextState, nextRev, { forceMirror: true, actionGrant: serverAuth.grantToken });
+    showNotification('تم استرجاع النسخة الاحتياطية بنجاح بعد التحقق من توازن القيود!', 'success');
+    return { success: true, message: 'تم استرجاع النسخة الاحتياطية بنجاح!' };
+  };
+
+  const setRawStoreDataGuarded = async (newData: TopStoreBackup): Promise<{ success: boolean; message: string }> => {
+    if (!checkStorePermission('backup.restore', 'استبدال بيانات النظام')) {
+      return { success: false, message: getPermissionDeniedMessage('استبدال بيانات النظام') };
+    }
+    const validation = validateBackupIntegrity(newData);
+    if (!validation.ok) {
+      const msg = validation.message || 'فشل التحقق من سلامة بيانات الاستيراد.';
+      showNotification(msg, 'error');
+      return { success: false, message: msg };
+    }
+    const serverAuth = await authorizeSensitiveActionOnServer('import_backup');
+    if (!serverAuth.ok || !serverAuth.grantToken) {
+      return { success: false, message: serverAuth.message || 'رفض الخادم عملية استبدال البيانات.' };
+    }
+    captureSafetyPreSnapshot('pre_import', data, serverAuth.grantToken);
+    const nextRev = Math.max(Date.now(), Number(data.cloudRevision || 0) + 1, Number(newData.cloudRevision || 0));
+    const nextState: TopStoreBackup = { ...newData, cloudRevision: nextRev };
+    setData(nextState);
+    writeSafeStoreToLocalStorage(STORAGE_KEY, nextState);
+    persistLocalMirror(nextState, nextRev, { forceMirror: true, actionGrant: serverAuth.grantToken });
+    return { success: true, message: 'تم تطبيق البيانات المحدثة بنجاح.' };
   };
 
   const exportBackupJson = (): string => {
@@ -9361,7 +10904,12 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         syncStatus,
         syncError,
         pendingSyncCount,
+        pendingOperations,
+        retryFailedSyncOp,
         hasInitializedFromCloud,
+        dataFreshnessState,
+        lastConfirmedCloudSyncIso,
+        enterVerifiedDegradedMode,
         syncConflicts,
         resolveSyncConflict,
         chartAccounts,
@@ -9369,6 +10917,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         fiscalYears,
         idempotencyRecords,
         marketingStats,
+        activeRole,
+        activeAccountKey,
+        activeAccountName,
+        canPerform,
         notification,
         showNotification,
         getAccountBalance,
@@ -9379,6 +10931,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         totalCustomerDebts,
         totalReceivables,
         totalExpenses,
+        returns,
+        totalReturns,
         addCustomer,
         updateCustomer,
         deleteCustomer,
@@ -9397,6 +10951,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         addExpense,
         updateExpense,
         deleteExpense,
+        addReturn,
+        cancelReturn,
         addJournalEntry,
         updateJournalEntry,
         deleteJournalEntry,
@@ -9484,9 +11040,11 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         restoreCompleteInitialData,
         purgeAllDataToEmpty,
         importBackup,
+        safetyPreSnapshotInfo,
+        restoreSafetyPreSnapshot,
         exportBackupJson,
         downloadBackupFile,
-        setRawStoreData: setData,
+        setRawStoreData: setRawStoreDataGuarded,
         processAssistantMessage,
         addAssistantLog
       }}

@@ -18,6 +18,7 @@ import {
 import { useStore } from '../context/StoreContext';
 import { SignaturePad } from './common/SignaturePad';
 import { PWAInstallButton } from './common/PWAInstallButton';
+import { ConfirmDialog } from './common/ConfirmDialog';
 import topStoreLogo from '../assets/logo';
 
 export const SettingsView: React.FC = () => {
@@ -30,6 +31,8 @@ export const SettingsView: React.FC = () => {
     purgeAllDataToEmpty,
     downloadBackupFile,
     importBackup,
+    safetyPreSnapshotInfo,
+    restoreSafetyPreSnapshot,
     customers,
     orders,
     accounts,
@@ -54,6 +57,7 @@ export const SettingsView: React.FC = () => {
   const [savedSuccess, setSavedSuccess] = useState(false);
   const [downloadSuccessMsg, setDownloadSuccessMsg] = useState<string | null>(null);
   const [backupStatusMsg, setBackupStatusMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [pendingConfirmAction, setPendingConfirmAction] = useState<'restore_cloud' | 'purge_all' | 'restore_safety' | null>(null);
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
@@ -75,9 +79,9 @@ export const SettingsView: React.FC = () => {
     if (!file) return;
 
     const reader = new FileReader();
-    reader.onload = event => {
+    reader.onload = async event => {
       const content = event.target?.result as string;
-      const res = importBackup(content);
+      const res = await importBackup(content);
       setBackupStatusMsg({
         type: res.success ? 'success' : 'error',
         text: res.message
@@ -362,17 +366,32 @@ export const SettingsView: React.FC = () => {
 
           <button
             type="button"
-            onClick={() => {
-              if (confirm('هل أنت متأكد من رغبتك في استعادة واعتماد أحدث نسخة من قاعدة البيانات السحابية Cloud Firestore بالكامل؟')) {
-                restoreCompleteInitialData();
-              }
-            }}
+            onClick={() => setPendingConfirmAction('restore_cloud')}
             className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-900 text-xs font-bold transition-colors cursor-pointer mr-auto shadow-xs"
           >
             <RotateCcw className="w-4 h-4" />
             <span>استعادة وتحديث البيانات من Cloud Firestore</span>
           </button>
         </div>
+
+        {safetyPreSnapshotInfo && (
+          <div className="p-3.5 bg-amber-50/90 border border-amber-200 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="text-xs text-amber-950 space-y-0.5">
+              <div className="font-bold">تتوفر نقطة أمان قابلة للاستعادة قبل آخر عملية حساسة</div>
+              <div className="text-[11px] text-amber-800">
+                العملاء: {safetyPreSnapshotInfo.customersCount} | الطلبات: {safetyPreSnapshotInfo.ordersCount} | القيود: {safetyPreSnapshotInfo.journalEntriesCount}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setPendingConfirmAction('restore_safety')}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold transition-colors cursor-pointer shrink-0"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>استعادة آخر نقطة أمان</span>
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Danger Zone: مسح وتصفير كافة البيانات */}
@@ -384,16 +403,12 @@ export const SettingsView: React.FC = () => {
               <span>منطقة العمليات الحساسة: حذف وتصفير كافة الحركات والبيانات</span>
             </h3>
             <p className="text-xs text-rose-700 mt-1">
-              تصفير كافة سجلات العملاء، الطلبات، المصروفات، والقيود للبدء من الصفر بقاعدة بيانات فارغة.
+              تصفير كافة سجلات العملاء، الطلبات، المصروفات، والقيود للبدء من الصفر بقاعدة بيانات فارغة (مع حفظ نقطة أمان تلقائياً قبل التنفيذ).
             </p>
           </div>
           <button
             type="button"
-            onClick={() => {
-              if (confirm('تحذير نهائي: هل أنت متأكد من تصفير كافة الحركات والطلبات والقيود بالكامل؟')) {
-                purgeAllDataToEmpty();
-              }
-            }}
+            onClick={() => setPendingConfirmAction('purge_all')}
             className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold transition-colors cursor-pointer shadow-xs shrink-0"
           >
             <Trash2 className="w-4 h-4" />
@@ -404,6 +419,59 @@ export const SettingsView: React.FC = () => {
           الحالة الحالية للنظام: {customers.length} عميل مسجل | {orders.length} طلبية | {expenses.length} مصروف | {journalEntries.length} قيد يومية محاسبي | {accounts.length} حساب وخزينة مالية.
         </div>
       </div>
+
+      <ConfirmDialog
+        isOpen={pendingConfirmAction !== null}
+        title={
+          pendingConfirmAction === 'purge_all'
+            ? 'تحذير نهائي: تصفير كافة الحركات والبيانات'
+            : pendingConfirmAction === 'restore_safety'
+            ? 'تأكيد استعادة نقطة الأمان السابقة'
+            : 'تأكيد استعادة البيانات من Cloud Firestore'
+        }
+        message={
+          pendingConfirmAction === 'purge_all'
+            ? 'تحذير نهائي: هل أنت متأكد من تصفير كافة الحركات والطلبات والقيود بالكامل؟ سيتم حفظ نقطة أمان قبل التصفير.'
+            : pendingConfirmAction === 'restore_safety'
+            ? 'هل أنت متأكد من استعادة نقطة الأمان المحفوظة قبل آخر عملية استيراد أو تصفير؟'
+            : 'هل أنت متأكد من رغبتك في استعادة واعتماد أحدث نسخة من قاعدة البيانات السحابية Cloud Firestore بالكامل؟'
+        }
+        confirmLabel={
+          pendingConfirmAction === 'purge_all'
+            ? 'نعم، تصفير البيانات'
+            : pendingConfirmAction === 'restore_safety'
+            ? 'نعم، استعادة نقطة الأمان'
+            : 'نعم، استعادة النسخة'
+        }
+        cancelLabel="إلغاء"
+        variant={pendingConfirmAction === 'purge_all' ? 'danger' : 'warning'}
+        onConfirm={async () => {
+          const action = pendingConfirmAction;
+          setPendingConfirmAction(null);
+          if (action === 'restore_cloud') {
+            const res = await restoreCompleteInitialData();
+            if (!res.success) {
+              setBackupStatusMsg({ type: 'error', text: res.message });
+              setTimeout(() => setBackupStatusMsg(null), 6000);
+            }
+          } else if (action === 'purge_all') {
+            const res = await purgeAllDataToEmpty();
+            setBackupStatusMsg({
+              type: res.success ? 'success' : 'error',
+              text: res.message
+            });
+            setTimeout(() => setBackupStatusMsg(null), 6000);
+          } else if (action === 'restore_safety') {
+            const res = await restoreSafetyPreSnapshot();
+            setBackupStatusMsg({
+              type: res.success ? 'success' : 'error',
+              text: res.message
+            });
+            setTimeout(() => setBackupStatusMsg(null), 6000);
+          }
+        }}
+        onCancel={() => setPendingConfirmAction(null)}
+      />
 
     </div>
   );

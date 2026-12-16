@@ -12,60 +12,37 @@ import {
 } from './AccountingEngine';
 import { DEFAULT_CHART_OF_ACCOUNTS } from '../data/defaultChartOfAccounts';
 
+export const ALL_ADMIN_PERMISSIONS: Permission[] = [
+  'customers.view', 'customers.create', 'customers.edit', 'customers.delete',
+  'orders.view', 'orders.create', 'orders.edit', 'orders.cancel',
+  'payments.view', 'payments.create', 'payments.edit', 'payments.reverse',
+  'expenses.view', 'expenses.create', 'expenses.edit', 'expenses.delete',
+  'journal.view', 'journal.create', 'journal.post', 'journal.reverse',
+  'reports.view', 'backup.create', 'backup.restore', 'users.manage', 'settings.manage'
+];
+
 /**
- * Standard Role-to-Permissions Mapping
- * Implements Deny by Default & Least Privilege
+ * Strict Two-Admin RBAC Mapping (Fail-Closed Deny-by-Default).
+ * Only authenticated administrative accounts (role: 'owner') hold permissions.
+ * Legacy sub-roles are explicitly revoked ([]).
  */
 export const ROLE_PERMISSIONS: Record<AppRole, Permission[]> = {
-  owner: [
-    'customers.view', 'customers.create', 'customers.edit', 'customers.delete',
-    'orders.view', 'orders.create', 'orders.edit', 'orders.cancel',
-    'payments.view', 'payments.create', 'payments.edit', 'payments.reverse',
-    'journal.view', 'journal.create', 'journal.post', 'journal.reverse',
-    'reports.view', 'backup.create', 'backup.restore', 'users.manage', 'settings.manage'
-  ],
-  manager: [
-    'customers.view', 'customers.create', 'customers.edit',
-    'orders.view', 'orders.create', 'orders.edit', 'orders.cancel',
-    'payments.view', 'payments.create', 'payments.edit', 'payments.reverse',
-    'journal.view', 'journal.create', 'journal.post',
-    'reports.view', 'backup.create', 'settings.manage'
-  ],
-  accountant: [
-    'customers.view',
-    'orders.view',
-    'payments.view', 'payments.create', 'payments.edit', 'payments.reverse',
-    'journal.view', 'journal.create', 'journal.post', 'journal.reverse',
-    'reports.view', 'backup.create'
-  ],
-  sales: [
-    'customers.view', 'customers.create', 'customers.edit',
-    'orders.view', 'orders.create', 'orders.edit',
-    'payments.view', 'payments.create',
-    'reports.view'
-  ],
-  shipping: [
-    'orders.view', 'orders.edit',
-    'reports.view'
-  ],
-  customer_service: [
-    'customers.view', 'customers.create',
-    'orders.view',
-    'reports.view'
-  ],
-  viewer: [
-    'customers.view',
-    'orders.view',
-    'reports.view'
-  ]
+  owner: [...ALL_ADMIN_PERMISSIONS],
+  manager: [],
+  accountant: [],
+  cashier: [],
+  sales: [],
+  shipping: [],
+  customer_service: [],
+  viewer: []
 };
 
 /**
- * Permission checker function for RBAC security
+ * Permission checker function for strict two-admin RBAC security.
  */
 export function hasPermission(role: AppRole, requiredPermission: Permission): boolean {
-  const allowed = ROLE_PERMISSIONS[role] || [];
-  return allowed.includes(requiredPermission);
+  if (role !== 'owner') return false;
+  return ROLE_PERMISSIONS.owner.includes(requiredPermission);
 }
 
 /**

@@ -5,11 +5,11 @@ import firebaseConfig from '../../firebase-applet-config.json';
 
 export const app = initializeApp(firebaseConfig);
 
-// Use fast WebChannel with automatic long-polling fallback behind restrictive proxies or firewalls
+// Force HTTPS long-polling in browser environments so proxies/iframes never stall 10s on WebChannel
 export const db = initializeFirestore(
   app,
   {
-    ...(typeof window !== 'undefined' ? { experimentalAutoDetectLongPolling: true } : {}),
+    ...(typeof window !== 'undefined' ? { experimentalForceLongPolling: true } : {}),
     ignoreUndefinedProperties: true,
   },
   firebaseConfig.firestoreDatabaseId
@@ -53,13 +53,14 @@ export async function testFirestoreConnection(): Promise<FirestoreConnectionChec
   } catch (error: any) {
     const latencyMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0);
     const msg = error instanceof Error ? error.message : String(error);
-    const code = error?.code ? String(error.code) : '';
+    const lowerMsg = msg.toLowerCase();
+    const code = error?.code ? String(error.code).toLowerCase() : '';
 
     // Server responded with permission-denied -> Firestore backend is online and reachable
     if (
       code === 'permission-denied' ||
-      msg.includes('Missing or insufficient permissions') ||
-      msg.includes('permission-denied')
+      lowerMsg.includes('missing or insufficient permissions') ||
+      lowerMsg.includes('permission-denied')
     ) {
       return {
         ok: true,
@@ -69,13 +70,32 @@ export async function testFirestoreConnection(): Promise<FirestoreConnectionChec
       };
     }
 
-    if (msg.includes('the client is offline')) {
-      console.warn('Firestore startup check: client is currently offline.');
+    if (
+      code === 'resource-exhausted' ||
+      lowerMsg.includes('quota') ||
+      lowerMsg.includes('resource_exhausted') ||
+      lowerMsg.includes('resource-exhausted')
+    ) {
+      return {
+        ok: false,
+        online: true,
+        latencyMs,
+        message: 'خادم Cloud Firestore متاح لكن تم بلوغ الحصة اليومية المجانية مؤقتاً (Quota Exceeded)'
+      };
+    }
+
+    if (
+      code === 'unavailable' ||
+      lowerMsg.includes('the client is offline') ||
+      lowerMsg.includes("didn't respond") ||
+      lowerMsg.includes('could not reach') ||
+      lowerMsg.includes('offline')
+    ) {
       return {
         ok: false,
         online: false,
         latencyMs,
-        message: 'العميل غير متصل بالإنترنت أو تعذر الوصول إلى خادم Firebase Firestore'
+        message: 'العميل غير متصل بالإنترنت أو تعذر الوصول إلى خادم Firebase Firestore حالياً'
       };
     }
 
@@ -88,5 +108,5 @@ export async function testFirestoreConnection(): Promise<FirestoreConnectionChec
   }
 }
 
-// Mandatory startup connection probe
-void testFirestoreConnection();
+// Note: Startup connection probe removed intentionally to prevent wasting Firestore read quota
+// on every page load before authentication. Health checks run on-demand via testConnectionNow().

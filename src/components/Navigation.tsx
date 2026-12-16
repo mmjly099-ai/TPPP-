@@ -24,7 +24,8 @@ import {
   Activity,
   Banknote,
   History,
-  FileSpreadsheet
+  FileSpreadsheet,
+  RefreshCw
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 
@@ -32,6 +33,7 @@ export type NavTab =
   | 'dashboard'
   | 'analytics'
   | 'orders'
+  | 'returns'
   | 'installments'
   | 'couriers'
   | 'invoices'
@@ -64,7 +66,7 @@ export const Navigation: React.FC<NavigationProps> = ({
   onSelectTab,
   setActiveTab
 }) => {
-  const { customers, orders, payments, accounts, expenses, shipments, otherReceivables, purchaseBatches, marketingCampaigns, installmentPlans, couriers, deliveryTrips, deliveryOrders, journalEntries, workers, auditLogs } = useStore();
+  const { customers, orders, payments, accounts, expenses, returns, shipments, otherReceivables, purchaseBatches, marketingCampaigns, installmentPlans, couriers, deliveryTrips, deliveryOrders, journalEntries, workers, auditLogs } = useStore();
   const [isFullMenuOpen, setIsFullMenuOpen] = useState(false);
 
   const selectedTab: NavTab = activeTab || currentTab || 'dashboard';
@@ -125,6 +127,14 @@ export const Navigation: React.FC<NavigationProps> = ({
       icon: ShoppingBag,
       badge: pendingOrdersCount > 0 ? pendingOrdersCount : undefined,
       color: 'emerald'
+    },
+    {
+      id: 'returns',
+      label: 'الاسترجاع والاستبدال',
+      description: 'تسجيل عمليات الاسترجاع والاستبدال للطلبات وسحب المبلغ من المحفظة وخصمه من الأرباح',
+      icon: RefreshCw,
+      badge: returns.filter(r => r.status !== 'cancelled').length || undefined,
+      color: 'rose'
     },
     {
       id: 'couriers',

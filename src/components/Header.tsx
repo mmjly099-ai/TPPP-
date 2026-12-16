@@ -21,6 +21,11 @@ import { useFirebase } from '../firebase/FirebaseContext';
 import { NavTab } from './Navigation';
 import { PWAInstallButton } from './common/PWAInstallButton';
 import topStoreLogo from '../assets/logo';
+import {
+  getFirestoreMetricsSnapshot,
+  getQuotaThresholdStatus,
+  subscribeFirestoreMetrics
+} from '../utils/firestoreMetrics';
 
 interface HeaderProps {
   onOpenNewOrder: () => void;
@@ -56,15 +61,29 @@ export const Header: React.FC<HeaderProps> = ({
     syncStatus,
     syncConflicts,
     pendingSyncCount,
-    showNotification
+    dataFreshnessState,
+    showNotification,
+    activeAccountName,
+    activeAccountKey
   } = useStore();
   const {
     currentUser,
     sessionAuthorized,
+    cloudDbStatus,
     isSyncing: isFirebaseSyncing,
     lastCloudSyncAt,
     connectCloudWithPasswordSession
   } = useFirebase();
+
+  const [quotaLevel, setQuotaLevel] = React.useState<'normal' | 'warning' | 'critical'>(() =>
+    getQuotaThresholdStatus(getFirestoreMetricsSnapshot()).level
+  );
+
+  React.useEffect(() => {
+    return subscribeFirestoreMetrics((m) => {
+      setQuotaLevel(getQuotaThresholdStatus(m).level);
+    });
+  }, []);
 
   const storeName = settings.storeName || 'TOP STORE – توب ستور';
   const businessName = settings.businessName || 'وسيط شراء وتسوق إلكتروني';
@@ -102,6 +121,13 @@ export const Header: React.FC<HeaderProps> = ({
           bg: 'bg-amber-50 text-amber-800 border-amber-300',
           dot: 'bg-amber-500'
         };
+      case 'quota_exceeded':
+        return {
+          label: 'حصة السحابة اليومية ممتلئة (محفوظ محلياً)',
+          shortLabel: 'حصة ممتلئة',
+          bg: 'bg-amber-50 text-amber-800 border-amber-300',
+          dot: 'bg-amber-500'
+        };
       case 'error':
         return {
           label: 'فشل الحفظ السحابي',
@@ -110,16 +136,51 @@ export const Header: React.FC<HeaderProps> = ({
           dot: 'bg-rose-600'
         };
       case 'synced':
+        if (dataFreshnessState === 'local_cached_unconfirmed' || cloudDbStatus !== 'available') {
+          return {
+            label: 'نسخة محلية غير مؤكدة (السحابة متوقفة مؤقتاً)',
+            shortLabel: 'محلي غير مؤكد',
+            bg: 'bg-amber-50 text-amber-800 border-amber-300',
+            dot: 'bg-amber-500'
+          };
+        }
+        if (dataFreshnessState === 'server_mirror_fallback') {
+          return {
+            label: 'نسخة خادم احتياطية (غير مؤكدة من Firestore)',
+            shortLabel: 'مرآة الخادم',
+            bg: 'bg-sky-50 text-sky-800 border-sky-300',
+            dot: 'bg-sky-500'
+          };
+        }
+        if (dataFreshnessState === 'empty_offline') {
+          return {
+            label: 'وضع مؤقت دون سحابة',
+            shortLabel: 'دون سحابة',
+            bg: 'bg-rose-50 text-rose-800 border-rose-300',
+            dot: 'bg-rose-500'
+          };
+        }
         return {
-          label: 'تمت المزامنة بنجاح',
-          shortLabel: 'متزامن',
+          label: 'متزامن حي (السحابة)',
+          shortLabel: 'متزامن حي',
           bg: 'bg-emerald-50 text-emerald-800 border-emerald-200',
           dot: 'bg-emerald-500'
         };
       default:
+        if (dataFreshnessState !== 'live_cloud' || cloudDbStatus !== 'available') {
+          return {
+            label:
+              dataFreshnessState === 'server_mirror_fallback'
+                ? 'نسخة خادم احتياطية (غير مؤكدة)'
+                : 'نسخة محلية غير مؤكدة سحابياً',
+            shortLabel: dataFreshnessState === 'server_mirror_fallback' ? 'مرآة الخادم' : 'محلي غير مؤكد',
+            bg: 'bg-amber-50 text-amber-800 border-amber-300',
+            dot: 'bg-amber-500'
+          };
+        }
         return {
-          label: 'متصل بالسحابة',
-          shortLabel: 'متصل',
+          label: 'متصل بالسحابة (حي)',
+          shortLabel: 'متصل حي',
           bg: 'bg-emerald-50 text-emerald-700 border-emerald-200',
           dot: 'bg-emerald-500'
         };
@@ -267,6 +328,14 @@ export const Header: React.FC<HeaderProps> = ({
                 <span className="text-xs bg-amber-100 text-amber-800 font-medium px-2 py-0.5 rounded-md">
                   {businessName}
                 </span>
+                {activeAccountName && (
+                  <span
+                    className="text-xs bg-emerald-50 text-emerald-800 border border-emerald-200 font-bold px-2 py-0.5 rounded-md"
+                    title={`الحساب الإداري النشط: ${activeAccountName}${activeAccountKey ? ` (${activeAccountKey})` : ''}`}
+                  >
+                    المسؤول: {activeAccountName}
+                  </span>
+                )}
               </div>
               <div className="flex items-center gap-3 text-xs text-slate-500 mt-0.5">
                 <span className="flex items-center gap-1">
@@ -399,12 +468,24 @@ export const Header: React.FC<HeaderProps> = ({
               {onNavigate && (
                 <button
                   onClick={() => onNavigate('firebase-monitor')}
-                  className="inline-flex items-center gap-1 px-2 py-1 text-xs font-bold hover:bg-black/5 rounded-md transition-colors cursor-pointer border-r border-current/20"
+                  className={`inline-flex items-center gap-1 px-2 py-1 text-xs font-bold hover:bg-black/5 rounded-md transition-colors cursor-pointer border-r border-current/20 ${
+                    quotaLevel === 'critical'
+                      ? 'text-rose-700'
+                      : quotaLevel === 'warning'
+                      ? 'text-amber-800'
+                      : ''
+                  }`}
                   title="فتح شاشة مراقبة المزامنة و Cloud Firestore ومعالجة التعارضات"
                 >
                   <Cloud className="w-3.5 h-3.5" />
                   <span className="hidden 2xl:inline">
-                    {syncConflicts.length > 0 ? `تعارضات (${syncConflicts.length})` : 'مراقبة Firebase'}
+                    {syncConflicts.length > 0
+                      ? `تعارضات (${syncConflicts.length})`
+                      : quotaLevel === 'critical'
+                      ? 'حصة حرجة (90%+)'
+                      : quotaLevel === 'warning'
+                      ? 'تنبيه حصة (75%+)'
+                      : 'مراقبة Firebase'}
                   </span>
                 </button>
               )}

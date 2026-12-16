@@ -27,8 +27,20 @@ import {
 import { useStore } from '../context/StoreContext';
 import { useFirebase, CloudAuditEntry } from '../firebase/FirebaseContext';
 import { firebaseProjectMeta, FirestoreConnectionCheckResult } from '../firebase/config';
+import { FIRESTORE_QUOTA_UPGRADE_URL } from '../firebase/errors';
 import { getOrCreateCurrentDevice, DeviceInfo, DeviceSyncRecord } from '../utils/deviceTracker';
 import { getAuthHeaders } from '../utils/authSession';
+import {
+  subscribeFirestoreMetrics,
+  getFirestoreMetricsSnapshot,
+  getQuotaThresholdStatus,
+  ESTIMATED_DAILY_FREE_WRITE_LIMIT,
+  ESTIMATED_DAILY_FREE_READ_LIMIT,
+  ESTIMATED_DAILY_FREE_REALTIME_LIMIT,
+  QUOTA_WARNING_THRESHOLD_RATIO
+} from '../utils/firestoreMetrics';
+import { getQueueSummary } from '../services/PendingSyncQueue';
+import { FirestoreUsageMetrics, PendingOperationStatus } from '../types';
 
 export const FirebaseMonitorView: React.FC = () => {
   const {
@@ -46,9 +58,12 @@ export const FirebaseMonitorView: React.FC = () => {
     syncStatus,
     syncError,
     pendingSyncCount,
+    pendingOperations,
+    retryFailedSyncOp,
     syncConflicts,
     resolveSyncConflict,
-    importBackup,
+    dataFreshnessState,
+    lastConfirmedCloudSyncIso,
     showNotification
   } = useStore();
 
@@ -56,20 +71,34 @@ export const FirebaseMonitorView: React.FC = () => {
     currentUser,
     sessionAuthorized,
     sessionRole,
+    sessionAccountKey,
+    sessionAccountName,
     isSyncing: isCloudSyncing,
     lastCloudSyncAt,
     cloudRevision,
     chunkInfo,
     firebaseRealtimeStatus,
+    cloudDbStatus,
+    quotaExceeded,
+    quotaKind,
+    resetQuotaCooldown,
     authError,
     cloudError,
-    anonymousProviderDisabled,
+    cloudAuthIssue,
     connectCloudWithPasswordSession,
+    signInCloudWithGoogle,
     testConnectionNow,
-    loadStoreFromCloud,
     getConnectedCloudDevices,
     getRecentCloudAuditLogs
   } = useFirebase();
+
+  const [usageMetrics, setUsageMetrics] = useState<FirestoreUsageMetrics>(() =>
+    getFirestoreMetricsSnapshot()
+  );
+
+  useEffect(() => {
+    return subscribeFirestoreMetrics((m) => setUsageMetrics(m));
+  }, []);
 
   const [currentDevice] = useState<DeviceInfo>(() => getOrCreateCurrentDevice());
   const [serverDevices, setServerDevices] = useState<DeviceSyncRecord[]>([]);
@@ -135,13 +164,14 @@ export const FirebaseMonitorView: React.FC = () => {
   }, [currentUser, sessionAuthorized, getConnectedCloudDevices, getRecentCloudAuditLogs]);
 
   useEffect(() => {
-    void checkHealth();
-    void fetchAllTelemetry();
-    const timer = setInterval(() => {
+    // Zero automatic background Firestore polling — only inspect once on mount if quota allows.
+    // Users can trigger manual refresh via the on-screen refresh button at any time.
+    if (!quotaExceeded && cloudDbStatus === 'available') {
+      void checkHealth();
       void fetchAllTelemetry();
-    }, 15000);
-    return () => clearInterval(timer);
-  }, [checkHealth, fetchAllTelemetry]);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const mergedDevices = React.useMemo(() => {
     const map = new Map<string, DeviceSyncRecord>();
@@ -244,26 +274,12 @@ export const FirebaseMonitorView: React.FC = () => {
 
     setIsRunningCloudOp(true);
     try {
-      const cloudRes = await loadStoreFromCloud();
-      if (!cloudRes || !cloudRes.dataJson) {
-        setUiNotice({
-          type: 'info',
-          text: 'لا توجد نسخة محفوظة بعد في Cloud Firestore.'
-        });
-        return;
-      }
-
-      const restoreResult = importBackup(cloudRes.dataJson);
-      if (restoreResult.success) {
-        setUiNotice({
-          type: 'success',
-          text: `تم التحقق من Checksum وسحب أحدث نسخة مكتملة (${cloudRes.chunkCount} أجزاء) من Cloud Firestore.`
-        });
-        showNotification('تم سحب أحدث نسخة موثقة من Cloud Firestore بنجاح', 'success');
-        void fetchAllTelemetry();
-      } else {
-        setUiNotice({ type: 'error', text: restoreResult.message });
-      }
+      await syncWithServer();
+      setUiNotice({
+        type: 'success',
+        text: 'تم التحقق من Checksum ومزامنة أحدث نسخة معتمدة من Cloud Firestore دون إعادة كتابة زائدة.'
+      });
+      showNotification('تم سحب أحدث نسخة موثقة من Cloud Firestore بنجاح', 'success');
     } catch (err: any) {
       setUiNotice({
         type: 'error',
@@ -325,6 +341,14 @@ export const FirebaseMonitorView: React.FC = () => {
           label: 'جارٍ مزامنة التغييرات ذرياً مع Cloud Firestore...',
           style: 'bg-amber-50 border-amber-200 text-amber-900',
           icon: RefreshCw
+        };
+      case 'quota_exceeded':
+        return {
+          label:
+            syncError ||
+            'تم بلوغ الحد اليومي المجاني لوحدات الكتابة في Firestore — البيانات محفوظة محلياً بأمان وسيتم التصفير منتصف الليل بتوقيت المحيط الهادئ.',
+          style: 'bg-amber-50 border-amber-300 text-amber-950',
+          icon: AlertTriangle
         };
       case 'error':
         return {
@@ -409,6 +433,52 @@ export const FirebaseMonitorView: React.FC = () => {
         </div>
       </div>
 
+      {/* Quota Exceeded Informational Card */}
+      {(syncStatus === 'quota_exceeded' || quotaExceeded) && (
+        <div className="p-4 rounded-2xl border border-amber-300 bg-amber-50/90 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+          <div className="space-y-1 text-amber-950">
+            <p className="font-black">
+              {quotaKind === 'read'
+                ? 'تم بلوغ الحصة اليومية المجانية لعمليات القراءة في Cloud Firestore'
+                : 'تنبيه الحصة اليومية المجانية (Cloud Firestore Spark / Enterprise Free Quota)'}
+            </p>
+            <p className="text-[11px] text-amber-900 leading-relaxed">
+              تُصفَّر الحصة اليومية المجانية تلقائياً منتصف الليل بتوقيت المحيط الهادئ (Midnight Pacific). تم إيقاف إعادة المحاولة التلقائية فوراً لمنع استهلاك إضافي، وحالة البيانات المعروضة حالياً هي:{' '}
+              <span className="font-bold">
+                {dataFreshnessState === 'server_mirror_fallback'
+                  ? 'مرآة الخادم الاحتياطية (غير مؤكدة من Firestore)'
+                  : dataFreshnessState === 'empty_offline'
+                  ? 'وضع مؤقت دون بيانات سحابية'
+                  : 'نسخة محلية غير مؤكدة سحابياً'}
+              </span>
+              {lastConfirmedCloudSyncIso ? ` • آخر تأكيد حي: ${formatTimeDifference(lastConfirmedCloudSyncIso)}` : ''}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                resetQuotaCooldown(true);
+                void syncWithServer();
+              }}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>إعادة فحص السحابة (محدود كل 45ث)</span>
+            </button>
+            <a
+              href={FIRESTORE_QUOTA_UPGRADE_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs transition-colors"
+            >
+              <span>فحص الحصة في Firebase Console</span>
+              <ExternalLink className="w-3.5 h-3.5" />
+            </a>
+          </div>
+        </div>
+      )}
+
       {/* Interactive Conflict Resolution Panel (when concurrent conflicting edits exist) */}
       {syncConflicts.length > 0 && (
         <div className="bg-white rounded-2xl border-2 border-rose-300 shadow-sm overflow-hidden">
@@ -485,17 +555,27 @@ export const FirebaseMonitorView: React.FC = () => {
         </div>
       )}
 
-      {/* One-time Anonymous Auth enablement guide if disabled in Firebase Console */}
-      {anonymousProviderDisabled && (
+      {/* Cloud Auth provider / dual-verification setup guide when needed */}
+      {cloudAuthIssue !== 'none' && (
         <div className="p-5 rounded-2xl border-2 border-amber-300 bg-amber-50 space-y-3">
           <div className="flex items-start gap-3">
             <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
             <div className="space-y-1.5 text-xs text-amber-950">
               <h3 className="text-sm font-black text-amber-900">
-                خطوة واحدة في Firebase لتشغيل المصادقة السحابية
+                إعداد المصادقة السحابية المزدوجة في Firebase
               </h3>
               <p className="leading-relaxed">
-                يجب تفعيل خيار <strong>Anonymous</strong> في Firebase Authentication Providers حتى يتصل أي جهاز بعد اجتياز التحقق من كلمة المرور على الخادم.
+                {cloudAuthIssue === 'provider_disabled'
+                  ? 'يجب تفعيل مزوّد Google و/أو Email/Password في Firebase Authentication Providers.'
+                  : cloudAuthIssue === 'unauthorized_domain'
+                  ? 'يجب إضافة نطاق الموقع الحالي ضمن Authorized Domains في إعدادات Firebase Authentication.'
+                  : cloudAuthIssue === 'email_missing_on_server'
+                  ? 'يجب ربط البريد الإلكتروني المعتمد لهذا الحساب الإداري عبر TOPSTORE_ADMIN1_EMAIL أو TOPSTORE_ADMIN2_EMAIL.'
+                  : cloudAuthIssue === 'email_mismatch'
+                  ? 'البريد الإلكتروني المستخدم في Firebase لا يطابق البريد المعتمد لهذا الحساب الإداري.'
+                  : cloudAuthIssue === 'popup_blocked'
+                  ? 'المتصفح حظر نافذة تسجيل دخول Google. اسمح بالنوافذ المنبثقة أو استخدم البريد وكلمة المرور.'
+                  : 'يلزم تأكيد البريد الإلكتروني لحساب Firebase (أو تسجيل الدخول عبر Google) لإتمام المزامنة.'}
               </p>
             </div>
           </div>
@@ -510,6 +590,12 @@ export const FirebaseMonitorView: React.FC = () => {
               <span>فتح Firebase Authentication Providers</span>
               <ExternalLink className="w-3.5 h-3.5" />
             </a>
+            <button
+              onClick={() => void signInCloudWithGoogle()}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold cursor-pointer"
+            >
+              <span>تأكيد عبر Google</span>
+            </button>
             <button
               onClick={() => void handleReconnectSession()}
               className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-white hover:bg-amber-100 text-amber-900 border border-amber-300 text-xs font-bold cursor-pointer"
@@ -569,7 +655,7 @@ export const FirebaseMonitorView: React.FC = () => {
                   </h3>
                   {currentUser && sessionAuthorized ? (
                     <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200">
-                      مفوض ({sessionRole || 'owner'}) ✓
+                      مفوض ({sessionAccountName || sessionAccountKey || 'مدير النظام'}) ✓
                     </span>
                   ) : (
                     <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-amber-50 text-amber-800 border border-amber-200">
@@ -703,13 +789,13 @@ export const FirebaseMonitorView: React.FC = () => {
 
         <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs space-y-2">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-bold text-slate-500">نظام التقسيم الذري (chunked_v2)</span>
+            <span className="text-xs font-bold text-slate-500">المزامنة التفاضلية الذكية (Delta + chunked_v2)</span>
             <HardDrive className="w-4 h-4 text-blue-600" />
           </div>
           <div className="text-sm font-black text-slate-900 font-mono">
             {(estimatedBytes / (1024 * 1024)).toFixed(2)} MB
             <span className="text-xs font-sans font-bold text-slate-500 mr-1.5">
-              ({chunkInfo ? `${chunkInfo.chunkCount} أجزاء موثقة` : 'تقسيم آمن'})
+              ({chunkInfo ? `${chunkInfo.chunkCount} أجزاء • Δ${chunkInfo.deltaSeq ?? 0}` : 'تفاضلي آمن'})
             </span>
           </div>
           <div className="text-[11px] text-slate-500 truncate font-mono">
@@ -733,6 +819,361 @@ export const FirebaseMonitorView: React.FC = () => {
           </div>
         </div>
       </div>
+
+      {/* Phase 4 & 5: Full Firestore Consumption, Quota Alerts & Continuity Monitor */}
+      {(() => {
+        const qSummary = getQueueSummary(pendingOperations);
+        const quotaStatus = getQuotaThresholdStatus(usageMetrics);
+        const readPercent = Math.round(quotaStatus.readRatio * 100);
+        const writePercent = Math.round(quotaStatus.writeRatio * 100);
+        const realtimePercent = Math.round(quotaStatus.realtimeRatio * 100);
+        const isCriticalQuota = quotaStatus.level === 'critical' || syncStatus === 'quota_exceeded' || quotaExceeded;
+        const isApproachingQuota =
+          quotaStatus.level === 'warning' ||
+          quotaStatus.readRatio >= QUOTA_WARNING_THRESHOLD_RATIO ||
+          quotaStatus.writeRatio >= QUOTA_WARNING_THRESHOLD_RATIO;
+        const statusBadgeMap: Record<
+          PendingOperationStatus,
+          { label: string; cls: string }
+        > = {
+          saved_locally: {
+            label: 'محفوظة محلياً',
+            cls: 'bg-amber-50 text-amber-800 border-amber-200'
+          },
+          pending_sync: {
+            label: 'بانتظار المزامنة',
+            cls: 'bg-blue-50 text-blue-800 border-blue-200'
+          },
+          synced: {
+            label: 'تمت مزامنتها',
+            cls: 'bg-emerald-50 text-emerald-800 border-emerald-200'
+          },
+          failed: {
+            label: 'فشلت وتحتاج معالجة',
+            cls: 'bg-rose-50 text-rose-800 border-rose-200'
+          }
+        };
+
+        return (
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+            <div className="p-4 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-black text-slate-900">
+                  مراقبة استهلاك Firebase الشامل والإنذار المبكر (75% / 90%)
+                </h3>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  تقدير يومي موحد لوحدات القراءة (50k)، الكتابة (40k)، التحديثات الفورية (50k)، الحذف والمصادقة موزعة حسب الشاشة والدالة ({usageMetrics.dateKey} PT).
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                {(qSummary.failedCount > 0 || qSummary.savedLocallyCount > 0) && (
+                  <button
+                    onClick={() => void retryFailedSyncOp()}
+                    disabled={isLocalSyncing || isCloudSyncing || sessionRole === 'viewer'}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isLocalSyncing ? 'animate-spin' : ''}`} />
+                    <span>مزامنة وإعادة محاولة العمليات المعلقة</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {(isCriticalQuota || isApproachingQuota) && (
+              <div
+                className={`mx-4 mt-4 p-3 rounded-xl border flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs ${
+                  isCriticalQuota
+                    ? 'border-rose-300 bg-rose-50 text-rose-950'
+                    : 'border-amber-300 bg-amber-50 text-amber-950'
+                }`}
+              >
+                <div className="flex items-center gap-2 font-bold">
+                  <AlertTriangle className={`w-4 h-4 shrink-0 ${isCriticalQuota ? 'text-rose-600' : 'text-amber-600'}`} />
+                  <span>
+                    {syncStatus === 'quota_exceeded' || quotaExceeded
+                      ? 'تحذير حرج: تم بلوغ الحصة اليومية — تم تفعيل قاطع الدائرة تلقائياً وحفظ العمليات في قائمة الانتظار.'
+                      : isCriticalQuota
+                      ? `تحذير حرج (90%+): اقترب الاستهلاك اليومي من الحد الأقصى (قراءة ${readPercent}% • كتابة ${writePercent}% • فوري ${realtimePercent}%).`
+                      : `تنبيه مبكر (75%+): استهلاك اليوم مرتفع (قراءة ${readPercent}% • كتابة ${writePercent}% • فوري ${realtimePercent}%).`}
+                  </span>
+                </div>
+                <a
+                  href={FIRESTORE_QUOTA_UPGRADE_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-[11px] font-bold underline shrink-0"
+                >
+                  فحص عداد Firebase الرسمي
+                </a>
+              </div>
+            )}
+
+            {/* Primary Quota Progress Bars */}
+            <div className="p-4 grid grid-cols-1 md:grid-cols-3 gap-3 border-b border-slate-100">
+              <div className="p-3 rounded-xl bg-sky-50/60 border border-sky-200 space-y-1.5">
+                <div className="flex items-center justify-between text-xs font-bold text-sky-900">
+                  <span>وحدات القراءة (Reads)</span>
+                  <span className="font-mono">{readPercent}%</span>
+                </div>
+                <div className="text-base font-black font-mono text-sky-950">
+                  ~{usageMetrics.estimatedReadUnits.toLocaleString()} / {ESTIMATED_DAILY_FREE_READ_LIMIT.toLocaleString()}
+                </div>
+                <div className="w-full h-2 rounded-full bg-sky-100 overflow-hidden">
+                  <div
+                    className={`h-full transition-all ${readPercent >= 90 ? 'bg-rose-600' : readPercent >= 75 ? 'bg-amber-500' : 'bg-sky-600'}`}
+                    style={{ width: `${Math.min(100, readPercent)}%` }}
+                  />
+                </div>
+                <div className="text-[10px] text-sky-800">
+                  {usageMetrics.successfulReads} قراءة ناجحة • {usageMetrics.failedReads} قراءة مرفوضة/فاشلة
+                </div>
+              </div>
+
+              <div className="p-3 rounded-xl bg-emerald-50/60 border border-emerald-200 space-y-1.5">
+                <div className="flex items-center justify-between text-xs font-bold text-emerald-900">
+                  <span>وحدات الكتابة (Writes)</span>
+                  <span className="font-mono">{writePercent}%</span>
+                </div>
+                <div className="text-base font-black font-mono text-emerald-950">
+                  ~{usageMetrics.estimatedWriteUnits.toLocaleString()} / {ESTIMATED_DAILY_FREE_WRITE_LIMIT.toLocaleString()}
+                </div>
+                <div className="w-full h-2 rounded-full bg-emerald-100 overflow-hidden">
+                  <div
+                    className={`h-full transition-all ${writePercent >= 90 ? 'bg-rose-600' : writePercent >= 75 ? 'bg-amber-500' : 'bg-emerald-600'}`}
+                    style={{ width: `${Math.min(100, writePercent)}%` }}
+                  />
+                </div>
+                <div className="text-[10px] text-emerald-800">
+                  {usageMetrics.successfulWrites} كتابة • توفير تفاضلي: {usageMetrics.savedWriteUnitsByDelta.toLocaleString()} وحدة
+                </div>
+              </div>
+
+              <div className="p-3 rounded-xl bg-purple-50/60 border border-purple-200 space-y-1.5">
+                <div className="flex items-center justify-between text-xs font-bold text-purple-900">
+                  <span>التحديثات الفورية (Realtime)</span>
+                  <span className="font-mono">{realtimePercent}%</span>
+                </div>
+                <div className="text-base font-black font-mono text-purple-950">
+                  ~{usageMetrics.estimatedRealtimeUnits.toLocaleString()} / {ESTIMATED_DAILY_FREE_REALTIME_LIMIT.toLocaleString()}
+                </div>
+                <div className="w-full h-2 rounded-full bg-purple-100 overflow-hidden">
+                  <div
+                    className={`h-full transition-all ${realtimePercent >= 90 ? 'bg-rose-600' : realtimePercent >= 75 ? 'bg-amber-500' : 'bg-purple-600'}`}
+                    style={{ width: `${Math.min(100, realtimePercent)}%` }}
+                  />
+                </div>
+                <div className="text-[10px] text-purple-800">
+                  {usageMetrics.realtimeEvents} حدث • حذف: {usageMetrics.deletesCount} • مصادقة: {usageMetrics.authCallsCount}
+                </div>
+              </div>
+            </div>
+
+            <div className="p-4 grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div className="p-3 rounded-xl bg-amber-50/70 border border-amber-200">
+                <span className="text-[11px] text-amber-800 font-bold block">العمليات المعلقة</span>
+                <span className="text-lg font-black font-mono text-amber-950">
+                  {qSummary.savedLocallyCount + qSummary.pendingSyncCount}
+                </span>
+                <span className="text-[10px] text-amber-700 block">
+                  {qSummary.savedLocallyCount} محفوظة محلياً • {qSummary.pendingSyncCount} بانتظار المزامنة
+                </span>
+              </div>
+
+              <div className="p-3 rounded-xl bg-rose-50/70 border border-rose-200">
+                <span className="text-[11px] text-rose-800 font-bold block">العمليات الفاشلة</span>
+                <span className="text-lg font-black font-mono text-rose-950">
+                  {qSummary.failedCount} / {usageMetrics.failedWrites + usageMetrics.failedReads}
+                </span>
+                <span className="text-[10px] text-rose-700 block">في القائمة / إجمالي اليوم</span>
+              </div>
+
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
+                <span className="text-[11px] text-slate-600 font-bold block">مرات إعادة المحاولة</span>
+                <span className="text-lg font-black font-mono text-slate-900">
+                  {usageMetrics.retryCount}
+                </span>
+                <span className="text-[10px] text-slate-500 block">محاولات تعافي تلقائية/يدوية</span>
+              </div>
+
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
+                <span className="text-[11px] text-slate-600 font-bold block">آخر مزامنة ناجحة</span>
+                <span className="text-xs font-black text-slate-900 block mt-1">
+                  {usageMetrics.lastSuccessfulSyncAt
+                    ? formatTimeDifference(usageMetrics.lastSuccessfulSyncAt)
+                    : lastCloudSyncAt || 'لم تتم اليوم بعد'}
+                </span>
+                <span className="text-[10px] text-slate-500 block font-mono">
+                  {usageMetrics.dateKey} (PT)
+                </span>
+              </div>
+            </div>
+
+            {/* Top Screens & Functions + Loop Warnings + Error Log */}
+            {(quotaStatus.topScreens.length > 0 ||
+              quotaStatus.topFunctions.length > 0 ||
+              usageMetrics.loopWarnings.length > 0 ||
+              usageMetrics.connectionErrors.length > 0) && (
+              <div className="p-4 border-t border-slate-100 grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
+                <div className="space-y-2">
+                  <h4 className="font-black text-slate-800">أكثر الشاشات والعمليات استهلاكاً اليوم</h4>
+                  <div className="rounded-xl border border-slate-200 divide-y divide-slate-100 bg-slate-50/40">
+                    {quotaStatus.topScreens.length === 0 ? (
+                      <div className="p-3 text-slate-400">لا توجد بيانات شاشات مسجلة اليوم بعد.</div>
+                    ) : (
+                      quotaStatus.topScreens.map((s) => (
+                        <div key={s.screen} className="px-3 py-2 flex items-center justify-between">
+                          <span className="font-bold text-slate-800">{s.screen}</span>
+                          <span className="font-mono text-[11px] text-slate-600">
+                            قراءة {s.reads} • كتابة {s.writes} • فوري {s.realtime} • حذف {s.deletes}
+                          </span>
+                        </div>
+                      ))
+                    )}
+                    {quotaStatus.topFunctions.map((f) => (
+                      <div key={f.fn} className="px-3 py-2 flex items-center justify-between bg-white">
+                        <span className="font-mono text-[11px] text-indigo-800 font-bold">{f.fn}()</span>
+                        <span className="font-mono text-[11px] text-slate-600">
+                          ق {f.reads} / ك {f.writes} / ف {f.realtime} {f.errors ? `• خطأ ${f.errors}` : ''}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="space-y-2">
+                  <h4 className="font-black text-slate-800">تنبيهات التكرار غير الطبيعي وسجل أخطاء الاتصال</h4>
+                  <div className="rounded-xl border border-slate-200 divide-y divide-slate-100 max-h-48 overflow-y-auto bg-slate-50/40">
+                    {usageMetrics.loopWarnings.map((w, idx) => (
+                      <div key={`${w.time}_${idx}`} className="px-3 py-2 bg-rose-50 text-rose-900">
+                        <div className="font-bold">{w.message}</div>
+                        <div className="text-[10px] font-mono opacity-75">{formatTimeDifference(w.time)}</div>
+                      </div>
+                    ))}
+                    {usageMetrics.connectionErrors.length === 0 && usageMetrics.loopWarnings.length === 0 ? (
+                      <div className="p-3 text-emerald-700 font-bold">
+                        لا توجد تنبيهات تكرار غير طبيعي أو أخطاء حصة مسجلة اليوم.
+                      </div>
+                    ) : (
+                      usageMetrics.connectionErrors.slice(0, 8).map((err, idx) => (
+                        <div key={`${err.time}_${idx}`} className="px-3 py-2 bg-white">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-mono text-[10px] font-bold text-rose-700">
+                              {err.operation} [{err.code}]
+                            </span>
+                            <span className="text-[10px] text-slate-400">{formatTimeDifference(err.time)}</span>
+                          </div>
+                          <div className="text-[11px] text-slate-700 truncate">{err.message}</div>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Pending Operations Queue Table */}
+            <div className="border-t border-slate-100">
+              <div className="px-4 py-2.5 bg-slate-50 flex items-center justify-between text-xs font-bold text-slate-700">
+                <span>قائمة العمليات التفاضلية المحلية ({pendingOperations.length})</span>
+                <span className="text-[11px] text-slate-500 font-normal">
+                  تُحفظ كل عملية بمعرف فريد لمنع التكرار ولا تُحذف إلا بعد تأكيد الخادم
+                </span>
+              </div>
+
+              {pendingOperations.length === 0 ? (
+                <div className="p-5 text-center text-xs text-slate-400">
+                  لا توجد عمليات معلقة — جميع التغييرات متزامنة بالكامل مع السحابة.
+                </div>
+              ) : (
+                <div className="overflow-x-auto max-h-72 overflow-y-auto">
+                  <table className="w-full text-right text-xs">
+                    <thead className="bg-slate-50/70 text-slate-600 font-bold border-b border-slate-100 sticky top-0">
+                      <tr>
+                        <th className="py-2.5 px-4">المعرف الفريد (opId)</th>
+                        <th className="py-2.5 px-4">العملية والجدول</th>
+                        <th className="py-2.5 px-4">السجل</th>
+                        <th className="py-2.5 px-4">الحالة</th>
+                        <th className="py-2.5 px-4">التفاصيل / الإجراء</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {pendingOperations.slice(0, 40).map((op) => {
+                        const badge = statusBadgeMap[op.status] || statusBadgeMap.saved_locally;
+                        const opLabel =
+                          op.opType === 'create'
+                            ? 'إنشاء'
+                            : op.opType === 'update'
+                            ? 'تعديل حقول'
+                            : 'حذف';
+                        const changedKeysCount = op.changedFields
+                          ? Object.keys(op.changedFields).filter((k) => !k.startsWith('_')).length
+                          : 0;
+
+                        return (
+                          <tr key={op.opId} className="hover:bg-slate-50/70">
+                            <td className="py-2.5 px-4 font-mono text-[10px] text-slate-500">
+                              {op.opId}
+                            </td>
+                            <td className="py-2.5 px-4">
+                              <span className="font-bold text-slate-800">{op.tableLabel}</span>
+                              <span className="block text-[10px] text-slate-500">
+                                {opLabel}
+                                {op.opType === 'update' && changedKeysCount > 0
+                                  ? ` (${changedKeysCount} حقول)`
+                                  : ''}
+                              </span>
+                            </td>
+                            <td className="py-2.5 px-4 font-bold text-slate-700">
+                              {op.recordLabel}
+                              <span className="block text-[10px] font-mono text-slate-400">
+                                #{String(op.recordId)}
+                              </span>
+                            </td>
+                            <td className="py-2.5 px-4">
+                              <span
+                                className={`inline-block px-2 py-0.5 rounded border text-[10px] font-bold ${badge.cls}`}
+                              >
+                                {badge.label}
+                              </span>
+                              {op.retryCount > 0 && (
+                                <span className="block text-[10px] text-slate-400 mt-0.5">
+                                  محاولات: {op.retryCount}
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-2.5 px-4">
+                              {op.status === 'failed' ? (
+                                <div className="flex items-center gap-2">
+                                  <span className="text-[10px] text-rose-700 truncate max-w-[180px]" title={op.lastError || ''}>
+                                    {op.lastError || 'فشلت المزامنة'}
+                                  </span>
+                                  <button
+                                    onClick={() => void retryFailedSyncOp(op.opId)}
+                                    disabled={sessionRole === 'viewer'}
+                                    className="px-2 py-1 rounded bg-rose-600 hover:bg-rose-700 text-white text-[10px] font-bold cursor-pointer shrink-0"
+                                  >
+                                    إعادة المحاولة
+                                  </button>
+                                </div>
+                              ) : op.lastError ? (
+                                <span className="text-[10px] text-amber-800">{op.lastError}</span>
+                              ) : (
+                                <span className="text-[10px] text-slate-400">
+                                  {formatTimeDifference(op.syncedAt || op.updatedAt)}
+                                </span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Connected Devices Table */}
       <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">

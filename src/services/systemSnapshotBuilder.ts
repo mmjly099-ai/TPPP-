@@ -138,6 +138,7 @@ export interface SystemGroundTruthSnapshot {
       grossProfit: number;
       grossMarginPercent: number;
       totalExpenses: number;
+      totalReturns: number;
       netProfit: number;
       netProfitMarginPercent: number;
       netCollectedCash: number;
@@ -455,11 +456,14 @@ export function buildComprehensiveStoreSnapshot(store: LiveStoreInputs): SystemG
   const cancelledExpenses = expenses.filter(e => e.status === 'cancelled');
   const totalActiveExpenses = roundCurrency(activeExpenses.reduce((s, e) => s + num(e.amount), 0));
 
+  const activeReturns = returns.filter((r: any) => r.status !== 'cancelled');
+  const totalReturnsAmount = roundCurrency(activeReturns.reduce((s: number, r: any) => s + num(r.amount), 0));
+
   const grossProfit = roundCurrency(Math.max(0, totalSales - totalPurchaseCost));
-  const netProfit = roundCurrency(grossProfit - totalActiveExpenses);
+  const netProfit = roundCurrency(grossProfit - totalActiveExpenses - totalReturnsAmount);
   const grossMarginPercent = totalSales > 0 ? Math.round((grossProfit / totalSales) * 100) : 0;
   const netProfitMarginPercent = totalSales > 0 ? Math.round((netProfit / totalSales) * 100) : 0;
-  const netCollectedCash = roundCurrency(totalPaidOnOrders - totalActiveExpenses);
+  const netCollectedCash = roundCurrency(totalPaidOnOrders - totalActiveExpenses - totalReturnsAmount);
   const aov = activeOrders.length > 0 ? Math.round(totalSales / activeOrders.length) : 0;
   const collectionRate = totalSales > 0 ? Math.round((totalPaidOnOrders / totalSales) * 100) : 0;
 
@@ -467,19 +471,25 @@ export function buildComprehensiveStoreSnapshot(store: LiveStoreInputs): SystemG
   const todayOrders = activeOrders.filter(o => dateOnly(o.orderDate || o.createdAt) === todayStr);
   const todayPayments = activePayments.filter(p => dateOnly(p.paymentDate || p.createdAt) === todayStr);
   const todayExpensesList = activeExpenses.filter(e => dateOnly((e as any).expenseDate || (e as any).date || e.createdAt) === todayStr);
+  const todayReturnsList = activeReturns.filter((r: any) => dateOnly(r.returnDate || r.createdAt) === todayStr);
   const todayCashIn = roundCurrency(todayPayments.reduce((s, p) => s + num(p.amount), 0));
-  const todayCashOut = roundCurrency(todayExpensesList.reduce((s, e) => s + num(e.amount), 0));
+  const todayCashOut = roundCurrency(
+    todayExpensesList.reduce((s, e) => s + num(e.amount), 0) +
+    todayReturnsList.reduce((s: number, r: any) => s + num(r.amount), 0)
+  );
 
   // Period helper for a specific YYYY-MM
   const computeMonthStats = (mk: string) => {
     const mOrders = activeOrders.filter(o => monthKeyOf(o.orderDate || o.createdAt) === mk);
     const mExpenses = activeExpenses.filter(e => monthKeyOf((e as any).expenseDate || (e as any).date || e.createdAt) === mk);
+    const mReturns = activeReturns.filter((r: any) => monthKeyOf(r.returnDate || r.createdAt) === mk);
     const mPayments = activePayments.filter(p => monthKeyOf(p.paymentDate || p.createdAt) === mk);
     const sales = roundCurrency(mOrders.reduce((s, o) => s + num(o.totalAmount), 0));
     const purchaseCost = roundCurrency(mOrders.reduce((s, o) => s + getOrderCost(o), 0));
     const gross = roundCurrency(Math.max(0, sales - purchaseCost));
     const exp = roundCurrency(mExpenses.reduce((s, e) => s + num(e.amount), 0));
-    const net = roundCurrency(gross - exp);
+    const retAmt = roundCurrency(mReturns.reduce((s: number, r: any) => s + num(r.amount), 0));
+    const net = roundCurrency(gross - exp - retAmt);
     const cashIn = roundCurrency(mPayments.reduce((s, p) => s + num(p.amount), 0));
     return {
       monthKey: mk,
@@ -762,6 +772,7 @@ export function buildComprehensiveStoreSnapshot(store: LiveStoreInputs): SystemG
         grossProfit,
         grossMarginPercent,
         totalExpenses: totalActiveExpenses,
+        totalReturns: totalReturnsAmount,
         netProfit,
         netProfitMarginPercent,
         netCollectedCash,

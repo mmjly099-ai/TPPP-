@@ -1,7 +1,8 @@
 import {
   TopStoreBackup,
   SyncTombstone,
-  SyncConflictRecord
+  SyncConflictRecord,
+  StoreDeltaOp
 } from '../types';
 
 export type StoreTableKey = keyof TopStoreBackup['tables'];
@@ -770,3 +771,216 @@ export function resolveConflictInState(
     }
   };
 }
+
+function recordMatchesDeltaId(rec: any, desc: TableDescriptor, recordId: string | number): boolean {
+  if (!rec || typeof rec !== 'object') return false;
+  const target = String(recordId);
+  const identity = getRecordIdentity(rec, desc);
+  if (identity !== null && identity === target) return true;
+  const raw = rec[desc.idField];
+  return raw !== undefined && raw !== null && String(raw) === target;
+}
+
+/**
+ * Computes field-level incremental delta operations between prevState and nextState.
+ * Skips derived `journalLines` because `journalEntries[].lines` is authoritative and
+ * `journalLines` is deterministically rebuilt during reconciliation.
+ */
+export function computeStoreDeltaOps(
+  prevState: TopStoreBackup | null,
+  nextState: TopStoreBackup,
+  deviceId: string
+): StoreDeltaOp[] {
+  if (!prevState?.tables || !nextState?.tables) {
+    return [];
+  }
+
+  const nowIso = new Date().toISOString();
+  const prevTables: any = prevState.tables;
+  const nextTables: any = nextState.tables;
+  const ops: StoreDeltaOp[] = [];
+
+  for (const desc of ALL_STORE_TABLES) {
+    if (desc.key === 'journalLines') {
+      continue;
+    }
+
+    const prevRows = Array.isArray(prevTables[desc.key]) ? prevTables[desc.key] : [];
+    const nextRows = Array.isArray(nextTables[desc.key]) ? nextTables[desc.key] : [];
+
+    const prevMap = new Map<string, any>();
+    for (const row of prevRows) {
+      const k = getRecordIdentity(row, desc);
+      if (k !== null) prevMap.set(k, row);
+    }
+
+    const nextIds = new Set<string>();
+    for (const row of nextRows) {
+      const k = getRecordIdentity(row, desc);
+      if (k === null) continue;
+      nextIds.add(k);
+
+      const stableId: string | number = desc.keyByField
+        ? k
+        : row[desc.idField] !== undefined && row[desc.idField] !== null
+        ? row[desc.idField]
+        : k;
+
+      const prevRow = prevMap.get(k);
+      if (!prevRow) {
+        ops.push({
+          table: desc.key,
+          tableLabel: desc.label,
+          opType: 'create',
+          recordId: stableId,
+          recordLabel: describeRecord(desc.key, row),
+          record: {
+            ...row,
+            _syncRev: Number(row?._syncRev || 0) + 1,
+            _updatedAt: nowIso,
+            _deviceId: deviceId
+          },
+          timestamp: nowIso
+        });
+        continue;
+      }
+
+      if (!recordsEqual(prevRow, row)) {
+        const allFieldKeys = new Set([...Object.keys(prevRow || {}), ...Object.keys(row || {})]);
+        const changedFields: Record<string, any> = {};
+        let hasBusinessChange = false;
+
+        for (const fieldKey of allFieldKeys) {
+          if (SYNC_META_KEYS.has(fieldKey)) continue;
+          const prevVal = prevRow?.[fieldKey];
+          const nextVal = row?.[fieldKey];
+          if (
+            JSON.stringify(stableNormalize(prevVal)) !==
+            JSON.stringify(stableNormalize(nextVal))
+          ) {
+            changedFields[fieldKey] = nextVal === undefined ? null : nextVal;
+            hasBusinessChange = true;
+          }
+        }
+
+        if (hasBusinessChange) {
+          changedFields._syncRev = Number(prevRow?._syncRev || row?._syncRev || 0) + 1;
+          changedFields._updatedAt = nowIso;
+          changedFields._deviceId = deviceId;
+
+          ops.push({
+            table: desc.key,
+            tableLabel: desc.label,
+            opType: 'update',
+            recordId: stableId,
+            recordLabel: describeRecord(desc.key, row),
+            changedFields,
+            timestamp: nowIso
+          });
+        }
+      }
+    }
+
+    if (!desc.appendOnly && prevRows.length > 0) {
+      for (const prevRow of prevRows) {
+        const k = getRecordIdentity(prevRow, desc);
+        if (k !== null && !nextIds.has(k)) {
+          const stableId: string | number = desc.keyByField
+            ? k
+            : prevRow[desc.idField] !== undefined && prevRow[desc.idField] !== null
+            ? prevRow[desc.idField]
+            : k;
+
+          ops.push({
+            table: desc.key,
+            tableLabel: desc.label,
+            opType: 'delete',
+            recordId: stableId,
+            recordLabel: describeRecord(desc.key, prevRow),
+            changedFields: { _deviceId: deviceId },
+            timestamp: nowIso
+          });
+        }
+      }
+    }
+  }
+
+  return ops;
+}
+
+/**
+ * Idempotently applies incremental delta operations onto a base checkpoint state.
+ * Guarantees duplicate creates/updates never duplicate records or journal entries.
+ */
+export function applyDeltaOpsToState(
+  baseState: TopStoreBackup,
+  ops: StoreDeltaOp[]
+): TopStoreBackup {
+  if (!ops || ops.length === 0) return baseState;
+
+  const nextTables: any = { ...baseState.tables };
+  const touchedTables = new Set<string>();
+  const tombstoneMap = new Map<string, SyncTombstone>();
+  for (const t of baseState.syncTombstones || []) {
+    if (t?.table && t?.recordId !== undefined) {
+      tombstoneMap.set(`${t.table}::${String(t.recordId)}`, t);
+    }
+  }
+
+  for (const op of ops) {
+    if (!op || !op.table) continue;
+    if (op.table === 'journalLines') continue;
+
+    const desc = ALL_STORE_TABLES.find((t) => t.key === op.table);
+    if (!desc) continue;
+
+    if (!touchedTables.has(desc.key)) {
+      nextTables[desc.key] = Array.isArray(nextTables[desc.key]) ? [...nextTables[desc.key]] : [];
+      touchedTables.add(desc.key);
+    }
+
+    const rows: any[] = nextTables[desc.key];
+    const matchIdx = rows.findIndex((r) => recordMatchesDeltaId(r, desc, op.recordId));
+    const tombKey = `${desc.key}::${String(op.recordId)}`;
+
+    if (op.opType === 'create' && op.record) {
+      if (matchIdx >= 0) {
+        rows[matchIdx] = { ...rows[matchIdx], ...op.record };
+      } else {
+        rows.unshift(op.record);
+      }
+      tombstoneMap.delete(tombKey);
+    } else if (op.opType === 'update' && op.changedFields) {
+      if (matchIdx >= 0) {
+        rows[matchIdx] = { ...rows[matchIdx], ...op.changedFields };
+      } else if (op.record) {
+        rows.unshift({ ...op.record, ...op.changedFields });
+      }
+      tombstoneMap.delete(tombKey);
+    } else if (op.opType === 'delete') {
+      if (matchIdx >= 0) {
+        nextTables[desc.key] = rows.filter((r) => !recordMatchesDeltaId(r, desc, op.recordId));
+      }
+      tombstoneMap.set(tombKey, {
+        table: desc.key,
+        recordId: op.recordId,
+        deletedAt: op.timestamp || new Date().toISOString(),
+        deletedByDeviceId: String(op.changedFields?._deviceId || 'delta_sync')
+      });
+    }
+  }
+
+  // Rebuild derived journalLines deterministically if journalEntries was modified
+  if (touchedTables.has('journalEntries') && Array.isArray(nextTables.journalEntries)) {
+    nextTables.journalLines = nextTables.journalEntries.flatMap((e: any) =>
+      Array.isArray(e?.lines) ? e.lines : []
+    );
+  }
+
+  return {
+    ...baseState,
+    syncTombstones: Array.from(tombstoneMap.values()),
+    tables: nextTables
+  };
+}
+

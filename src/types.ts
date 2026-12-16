@@ -238,6 +238,7 @@ export interface FinancialTransaction {
   orderId?: number | null;
   paymentId?: number | null;
   expenseId?: number | null;
+  returnId?: number | null;
   purchaseBatchId?: number | null;
   customerId?: number | null;
   transferGroup?: string | null;
@@ -245,6 +246,30 @@ export interface FinancialTransaction {
   notes?: string | null;
   referenceNumber?: string | null;
   createdAt: string;
+}
+
+export type ReturnRecordType = 'return' | 'exchange';
+
+export interface ReturnRecord {
+  id: number;
+  returnNumber: string;
+  type: ReturnRecordType;
+  orderId: number;
+  orderNumber: string | number;
+  customerId: number;
+  customerName?: string;
+  customerCode?: string;
+  accountId: number;
+  accountName: string;
+  amount: number;
+  returnDate: string;
+  reason: string;
+  notes?: string | null;
+  status: 'active' | 'cancelled';
+  financialTransactionId?: number | null;
+  journalEntryId?: number | null;
+  createdAt: string;
+  cancelledAt?: string | null;
 }
 
 export type AccountCategory = 'asset' | 'liability' | 'equity' | 'revenue' | 'expense';
@@ -293,7 +318,17 @@ export interface IdempotencyRecord {
   userId?: number;
 }
 
-export type AppRole = 'owner' | 'manager' | 'accountant' | 'sales' | 'shipping' | 'customer_service' | 'viewer';
+export type AdminAccountKey = 'admin_1' | 'admin_2';
+
+export type AppRole =
+  | 'owner'
+  | 'manager'
+  | 'accountant'
+  | 'cashier'
+  | 'sales'
+  | 'shipping'
+  | 'customer_service'
+  | 'viewer';
 
 export type Permission =
   | 'customers.view'
@@ -308,6 +343,10 @@ export type Permission =
   | 'payments.create'
   | 'payments.edit'
   | 'payments.reverse'
+  | 'expenses.view'
+  | 'expenses.create'
+  | 'expenses.edit'
+  | 'expenses.delete'
   | 'journal.view'
   | 'journal.create'
   | 'journal.post'
@@ -338,7 +377,7 @@ export interface JournalEntry {
   entryNumber: string;
   journalNumber?: string;
   transactionId?: number | null;
-  sourceType?: 'order' | 'payment' | 'expense' | 'purchase_batch' | 'purchase_batch_payment' | 'receivable' | 'manual' | 'reversal' | 'opening_balance';
+  sourceType?: 'order' | 'payment' | 'expense' | 'return' | 'purchase_batch' | 'purchase_batch_payment' | 'receivable' | 'manual' | 'reversal' | 'opening_balance' | 'customer_adjustment';
   sourceId?: number | string | null;
   sourceNumber?: string | null;
   status?: JournalEntryStatus;
@@ -605,7 +644,9 @@ export interface Owner {
 
 export interface AuditLog {
   id: number;
-  actorId?: number | null;
+  actorId?: number | string | null;
+  actorAccountKey?: AdminAccountKey | string;
+  actorIdentifier?: string;
   performedBy?: string;
   actorName?: string;
   actorRole?: SyncAuthRole | string;
@@ -771,6 +812,7 @@ export type SyncStatusState =
   | 'syncing'
   | 'synced'
   | 'offline'
+  | 'quota_exceeded'
   | 'conflict'
   | 'error';
 
@@ -801,12 +843,118 @@ export interface SyncConflictRecord {
   resolvedAt?: string;
 }
 
+export type PendingOperationStatus =
+  | 'saved_locally'
+  | 'pending_sync'
+  | 'synced'
+  | 'failed';
+
+export type DeltaOpType = 'create' | 'update' | 'delete';
+
+export interface StoreDeltaOp {
+  table: string;
+  tableLabel?: string;
+  opType: DeltaOpType;
+  recordId: string | number;
+  recordLabel?: string;
+  changedFields?: Record<string, any>;
+  record?: any;
+  timestamp: string;
+}
+
+export interface PendingSyncOperation {
+  opId: string;
+  scopeKey: string;
+  table: string;
+  tableLabel: string;
+  opType: DeltaOpType;
+  recordId: string | number;
+  recordLabel: string;
+  changedFields?: Record<string, any>;
+  record?: any;
+  payloadHash: string;
+  status: PendingOperationStatus;
+  retryCount: number;
+  lastError: string | null;
+  createdAt: string;
+  updatedAt: string;
+  syncedAt?: string | null;
+}
+
+export type DataFreshnessState =
+  | 'live_cloud'
+  | 'local_cached_unconfirmed'
+  | 'server_mirror_fallback'
+  | 'empty_offline';
+
+export type CloudDbStatus =
+  | 'available'
+  | 'read_quota_exceeded'
+  | 'write_quota_exceeded'
+  | 'offline'
+  | 'error';
+
+export interface FirestoreScreenUsage {
+  reads: number;
+  writes: number;
+  realtime: number;
+  deletes: number;
+}
+
+export interface FirestoreFunctionUsage {
+  reads: number;
+  writes: number;
+  realtime: number;
+  deletes: number;
+  errors: number;
+}
+
+export interface FirestoreConnectionErrorEntry {
+  time: string;
+  operation: string;
+  code: string;
+  message: string;
+  isQuota?: boolean;
+  quotaKind?: 'read' | 'write' | 'realtime' | 'unknown';
+}
+
+export interface FirestoreLoopWarningEntry {
+  time: string;
+  source: string;
+  countInWindow: number;
+  message: string;
+}
+
+export interface FirestoreUsageMetrics {
+  dateKey: string;
+  successfulWrites: number;
+  estimatedWriteUnits: number;
+  savedWriteUnitsByDelta: number;
+  failedWrites: number;
+  successfulReads: number;
+  estimatedReadUnits: number;
+  failedReads: number;
+  realtimeEvents: number;
+  estimatedRealtimeUnits: number;
+  deletesCount: number;
+  authCallsCount: number;
+  retryCount: number;
+  lastSuccessfulSyncAt: string | null;
+  lastError: string | null;
+  byScreen: Record<string, FirestoreScreenUsage>;
+  byFunction: Record<string, FirestoreFunctionUsage>;
+  connectionErrors: FirestoreConnectionErrorEntry[];
+  loopWarnings: FirestoreLoopWarningEntry[];
+}
+
 export interface TopStoreBackup {
   format: string;
   version: number;
   datasetId?: string;
   createdAt: string;
   cloudRevision?: number;
+  baseCheckpointRev?: number;
+  deltaSeq?: number;
   activeVersionId?: string;
   checksum?: string;
   lastModifiedByDeviceId?: string;
@@ -832,7 +980,7 @@ export interface TopStoreBackup {
     discountCodes?: DiscountCode[];
     marketingBudgets?: MarketingBudget[];
     referrals?: Referral[];
-    returns?: any[];
+    returns?: ReturnRecord[];
     auditLogs: AuditLog[];
     assistantLogs: AssistantLog[];
     owners: Owner[];

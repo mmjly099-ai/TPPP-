@@ -28,6 +28,7 @@ import {
   Lock
 } from 'lucide-react';
 import { useStore } from '../../context/StoreContext';
+import { getActiveActorInfo } from '../../utils/authSession';
 import {
   ParsedFileData,
   ParsedSheet,
@@ -211,10 +212,14 @@ export const DataImportView: React.FC = () => {
   };
 
   // Direct Apply Native Backup (from ZIP or JSON)
-  const handleApplyNativeDirectly = () => {
+  const handleApplyNativeDirectly = async () => {
     if (!parsedFile?.rawNativeData) return;
     const raw = parsedFile.rawNativeData;
-    setRawStoreData(raw);
+    const applyRes = await setRawStoreData(raw);
+    if (!applyRes.success) {
+      setErrorMessage(applyRes.message);
+      return;
+    }
 
     const totalRecords: number = Object.values(raw.tables || {}).reduce(
       (sum: number, arr: any) => sum + (Array.isArray(arr) ? arr.length : 0),
@@ -227,7 +232,7 @@ export const DataImportView: React.FC = () => {
       fileType: parsedFile.fileType,
       fileSize: parsedFile.fileSize,
       timestamp: new Date().toISOString(),
-      performedBy: 'مالك مجلي (مدير النظام)',
+      performedBy: getActiveActorInfo().performedBy,
       status: 'completed',
       deduplicationMode: 'update',
       totalRecords,
@@ -281,7 +286,7 @@ export const DataImportView: React.FC = () => {
           type: parsedFile.fileType,
           size: parsedFile.fileSize
         },
-        currentUser: 'المدير العام (مالك مجلي)',
+        currentUser: getActiveActorInfo().performedBy,
         onProgress: (stage, percent, details) => {
           setProgressStage(stage);
           setProgressPercent(percent);
@@ -289,8 +294,13 @@ export const DataImportView: React.FC = () => {
         }
       });
 
-      // Update global context state
-      setRawStoreData(result.updatedData);
+      // Update global context state via server-authorized guard
+      const applyRes = await setRawStoreData(result.updatedData);
+      if (!applyRes.success) {
+        setErrorMessage(applyRes.message);
+        setCurrentStep('validation');
+        return;
+      }
       setLastOperation(result.operation);
       setHistoryList(getStoredImportHistory());
       setCurrentStep('completed');
@@ -302,14 +312,18 @@ export const DataImportView: React.FC = () => {
   };
 
   // Rollback Action
-  const handleConfirmRollback = () => {
+  const handleConfirmRollback = async () => {
     if (!rollbackOp) return;
     setIsRollbackLoading(true);
 
     try {
       const res = rollbackImportOperation(data, rollbackOp.id, 'remove_created_only');
       if (res.success && res.updatedData) {
-        setRawStoreData(res.updatedData);
+        const applyRes = await setRawStoreData(res.updatedData);
+        if (!applyRes.success) {
+          setErrorMessage(applyRes.message);
+          return;
+        }
         setHistoryList(getStoredImportHistory());
         setSuccessMessage(res.message);
         setRollbackOp(null);

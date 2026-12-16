@@ -44,6 +44,7 @@ import { useStore } from '../context/StoreContext';
 import topStoreLogo from '../assets/logo';
 import { JournalEntry, JournalLine, ChartAccount, AccountCategory, AuditLog, FiscalPeriod, FiscalYear } from '../types';
 import { isEntryActiveInLedger, resolveChartAccount } from '../services/AccountingEngine';
+import { ConfirmDialog } from './common/ConfirmDialog';
 
 type ActiveViewTab = 'entries' | 'deleted_entries' | 'chart_accounts' | 'trial_balance' | 'ledger' | 'income_statement' | 'balance_sheet' | 'reconciliation' | 'fiscal_periods' | 'audit_trail';
 
@@ -111,6 +112,7 @@ export const JournalView: React.FC = () => {
   const [reversalReason, setReversalReason] = useState('إلغاء وتسوية القيد بالكامل');
   const [reverseOperationOption, setReverseOperationOption] = useState(true);
   const [refundWalletOption, setRefundWalletOption] = useState(true);
+  const [lockingPeriod, setLockingPeriod] = useState<FiscalPeriod | null>(null);
 
   // Deleted & Reversed (Restorable) Entries
   const activeJournalEntries = useMemo(
@@ -212,6 +214,10 @@ export const JournalView: React.FC = () => {
   }, [journalEntries, selectedFiscalYear]);
 
   // Filtered Journal Entries
+  const [visibleEntriesLimit, setVisibleEntriesLimit] = useState(40);
+  React.useEffect(() => {
+    setVisibleEntriesLimit(40);
+  }, [searchTerm, sourceFilter, statusFilter, balanceFilter, dateRange.start, dateRange.end]);
   const filteredEntries = useMemo(() => {
     return journalEntries.filter(entry => {
       // Status filter
@@ -1026,7 +1032,7 @@ export const JournalView: React.FC = () => {
             </div>
           ) : (
             <div className="space-y-3.5">
-              {filteredEntries.map(entry => {
+              {filteredEntries.slice(0, visibleEntriesLimit).map(entry => {
                 const totalDebit = (entry.lines || [])
                   .filter(l => l.side === 'debit')
                   .reduce((s, l) => s + (parseFloat(String(l.amount)) || 0), 0);
@@ -1206,6 +1212,29 @@ export const JournalView: React.FC = () => {
                   </div>
                 );
               })}
+              {filteredEntries.length > visibleEntriesLimit && (
+                <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="text-slate-600 font-semibold">
+                    عرض {Math.min(visibleEntriesLimit, filteredEntries.length).toLocaleString()} من أصل {filteredEntries.length.toLocaleString()} قيد يومية
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setVisibleEntriesLimit(prev => prev + 40)}
+                      className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-bold cursor-pointer"
+                    >
+                      عرض 40 قيداً إضافياً
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setVisibleEntriesLimit(filteredEntries.length)}
+                      className="px-3 py-1.5 rounded-lg bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 font-bold cursor-pointer"
+                    >
+                      عرض الكل
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -2461,11 +2490,7 @@ export const JournalView: React.FC = () => {
 
                             {period.status !== 'locked' && (
                               <button
-                                onClick={() => {
-                                  if (confirm(`هل أنت متأكد من القفل النهائي للفترة (${period.periodName})؟ لن يمكن التراجع عن هذا الإجراء.`)) {
-                                    lockFiscalPeriod(period.id);
-                                  }
-                                }}
+                                onClick={() => setLockingPeriod(period)}
                                 className="px-2.5 py-1 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-lg text-[11px] font-bold transition cursor-pointer flex items-center gap-1"
                                 title="قفل نهائي وتأمين"
                               >
@@ -3108,6 +3133,26 @@ export const JournalView: React.FC = () => {
         />
       )}
 
+      <ConfirmDialog
+        isOpen={lockingPeriod !== null}
+        title="تأكيد القفل النهائي للفترة المحاسبية"
+        message={
+          lockingPeriod
+            ? `هل أنت متأكد من القفل النهائي للفترة (${lockingPeriod.periodName})؟ لن يمكن التراجع عن هذا الإجراء.`
+            : ''
+        }
+        confirmLabel="نعم، قفل نهائي"
+        cancelLabel="إلغاء"
+        variant="danger"
+        onConfirm={() => {
+          if (lockingPeriod) {
+            lockFiscalPeriod(lockingPeriod.id);
+          }
+          setLockingPeriod(null);
+        }}
+        onCancel={() => setLockingPeriod(null)}
+      />
+
     </div>
   );
 };
@@ -3440,6 +3485,7 @@ const EditJournalEntryModal: React.FC<EditJournalEntryModalProps> = ({
   const [description, setDescription] = useState(entry.description || '');
   const [date, setDate] = useState((entry.createdAt || new Date().toISOString()).slice(0, 10));
   const [syncSourceDocument, setSyncSourceDocument] = useState(true);
+  const [validationAlertMsg, setValidationAlertMsg] = useState<string | null>(null);
   const [lines, setLines] = useState<JournalLine[]>(
     (entry.lines || []).map((l, idx) => ({
       ...l,
@@ -3557,7 +3603,7 @@ const EditJournalEntryModal: React.FC<EditJournalEntryModalProps> = ({
     if (!isBalanced) return;
     const hasZeroOrNegative = lines.some(l => (parseFloat(String(l.amount)) || 0) <= 0);
     if (hasZeroOrNegative) {
-      alert('يجب أن تكون مبالغ جميع أطراف القيد أكبر من الصفر.');
+      setValidationAlertMsg('يجب أن تكون مبالغ جميع أطراف القيد أكبر من الصفر.');
       return;
     }
     onSave(entry.id, {
@@ -3746,6 +3792,17 @@ const EditJournalEntryModal: React.FC<EditJournalEntryModalProps> = ({
           </div>
         </form>
       </div>
+
+      <ConfirmDialog
+        isOpen={validationAlertMsg !== null}
+        title="تنبيه التحقق من القيد المحاسبي"
+        message={validationAlertMsg || ''}
+        confirmLabel="حسناً"
+        hideCancel
+        variant="warning"
+        onConfirm={() => setValidationAlertMsg(null)}
+        onCancel={() => setValidationAlertMsg(null)}
+      />
     </div>
   );
 };

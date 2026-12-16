@@ -40,7 +40,12 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
   const { customers, getCustomerBalance, totalCustomerDebts } = useStore();
   const [searchTerm, setSearchTerm] = useState('');
   const [govFilter, setGovFilter] = useState('ALL');
+  const [visibleLimit, setVisibleLimit] = useState(60);
   const [selectedDocsCustomer, setSelectedDocsCustomer] = useState<Customer | null>(null);
+
+  React.useEffect(() => {
+    setVisibleLimit(60);
+  }, [searchTerm, govFilter]);
 
   const handleStatementClick = (customer: Customer) => {
     if (onViewStatement) onViewStatement(customer);
@@ -148,7 +153,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {filteredCustomers.map(customer => {
+              {filteredCustomers.slice(0, visibleLimit).map(customer => {
                 const balance = getCustomerBalance(customer.id);
                 const hasDebt = balance > 0;
                 const cleanPhone = customer.phone.replace(/[^0-9+]/g, '');
@@ -259,6 +264,29 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
             </tbody>
           </table>
         </div>
+        {filteredCustomers.length > visibleLimit && (
+          <div className="p-3 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="text-slate-600 font-semibold">
+              عرض {Math.min(visibleLimit, filteredCustomers.length).toLocaleString()} من أصل {filteredCustomers.length.toLocaleString()} عميل
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setVisibleLimit(prev => prev + 60)}
+                className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-bold cursor-pointer"
+              >
+                عرض 60 إضافية
+              </button>
+              <button
+                type="button"
+                onClick={() => setVisibleLimit(filteredCustomers.length)}
+                className="px-3 py-1.5 rounded-lg bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 font-bold cursor-pointer"
+              >
+                عرض الكل
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Customer Documents Modal (Requirement 17) */}

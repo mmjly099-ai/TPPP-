@@ -419,7 +419,7 @@ export const InvoicesView: React.FC = () => {
       return {
         docNumber: rec ? `REC-${100000 + rec.id}` : 'REC-100001',
         date: rec ? rec.date : '2026/9/25',
-        receivable: rec || { id: 1, name: 'أحمد علي', phone: '777000111', reason: 'ذمة شحن', amount: '5000', settledAmount: '2000', status: 'partial', date: '2026/9/20' }
+        receivable: rec || { id: 1, name: 'طرف ذمة / مندوب', phone: '777000111', reason: 'ذمة شحن', amount: '5000', settledAmount: '2000', status: 'partial', date: '2026/9/20' }
       };
     }
 

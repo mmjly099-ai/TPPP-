@@ -106,12 +106,8 @@ export const SettlementsAndCollectionsTab: React.FC<SettlementsAndCollectionsTab
 
   const handleCancelSettlement = (settlement: CourierSettlement) => {
     if (settlement.status === 'cancelled') return;
-    const reason = window.prompt(
-      `هل أنت متأكد من إلغاء التسوية #${settlement.settlementNumber} وإرجاع المبلغ (${settlement.amount} ريال) لرصيد المحفظة ${settlement.walletName}؟ يرجى إدخال سبب الإلغاء:`
-    );
-    if (reason !== null) {
-      cancelCourierSettlement(settlement.id, reason.trim() || 'إلغاء بناء على طلب المستخدم');
-    }
+    setCancelReason('');
+    setSettlementToCancel(settlement);
   };
 
   return (

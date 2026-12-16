@@ -14,15 +14,78 @@ service cloud.firestore {
     }
 
     function isVerifiedUser() {
-      return isSignedIn() && request.auth.token.email_verified == true;
+      return isSignedIn() &&
+             request.auth.token.keys().hasAny(['email_verified']) &&
+             request.auth.token.email_verified == true;
+    }
+
+    function hasVerifiedEmailClaim() {
+      return isVerifiedUser() &&
+             request.auth.token.keys().hasAny(['email']) &&
+             request.auth.token.email is string;
     }
 
     function isUser(userId) {
       return isVerifiedUser() && request.auth.uid == userId;
     }
 
-    function isBootstrapAdmin() {
-      return isVerifiedUser() && request.auth.token.email == "m1193883q@gmail.com";
+    // Strict Two-Admin Email Allowlist (Standard Firebase Client Auth: Google / Email-Password)
+    function isAdmin1Email() {
+      return hasVerifiedEmailClaim() &&
+             request.auth.token.email == "m1193883q@gmail.com";
+    }
+
+    function isAdmin2Email() {
+      // Fail-closed until Admin 2's verified email is explicitly supplied and approved.
+      // Example: return hasVerifiedEmailClaim() && request.auth.token.email == "admin2@example.com";
+      return false;
+    }
+
+    function isApprovedAdminEmail() {
+      return isAdmin1Email() || isAdmin2Email();
+    }
+
+    function isApprovedAdminEmailForAccountKey(accountKey) {
+      return (accountKey == 'admin_1' && isAdmin1Email()) ||
+             (accountKey == 'admin_2' && isAdmin2Email());
+    }
+
+    // Optional server-minted Custom Token claim (when FIREBASE_SERVICE_ACCOUNT_JSON is provided)
+    function hasTrustedRoleClaim() {
+      return isSignedIn() &&
+             request.auth.token.keys().hasAny(['topstoreRole']) &&
+             request.auth.token.topstoreRole == 'owner' &&
+             request.auth.token.keys().hasAny(['topstoreAccountKey']) &&
+             request.auth.token.topstoreAccountKey in ['admin_1', 'admin_2'];
+    }
+
+    function isAuthorizedAccountKey(accountKey) {
+      return accountKey in ['admin_1', 'admin_2'] &&
+             (
+               isApprovedAdminEmailForAccountKey(accountKey) ||
+               (hasTrustedRoleClaim() && request.auth.token.topstoreAccountKey == accountKey)
+             );
+    }
+
+    function isValidSessionEmailBinding(data) {
+      return !('accountEmail' in data)
+        ? hasTrustedRoleClaim()
+        : (
+            data.accountEmail is string &&
+            data.accountEmail.size() > 0 &&
+            data.accountEmail.size() <= 256 &&
+            (
+              (hasVerifiedEmailClaim() && data.accountEmail == request.auth.token.email) ||
+              hasTrustedRoleClaim()
+            )
+          );
+    }
+
+    // Strict Two-Admin Session Verification (Shared legacy owner proof permanently removed):
+    function isValidSessionForRole(role, accountKey, data) {
+      return role == 'owner' &&
+             isAuthorizedAccountKey(accountKey) &&
+             isValidSessionEmailBinding(data);
     }
 
     function isValidId(id) {
@@ -41,19 +104,16 @@ service cloud.firestore {
       return isValidLegacyShardId(id) || isValidVersionedShardId(id);
     }
 
+    function isValidDeltaId(id) {
+      return isValidId(id) && id.matches('^d_[0-9]+_[0-9]+$');
+    }
+
     function incoming() {
       return request.resource.data;
     }
 
     function existing() {
       return resource.data;
-    }
-
-    // Server-verified password unlock session gate (Raw Anonymous Auth alone is DENIED)
-    function isValidSessionProof(proof) {
-      return proof is string &&
-             proof.size() == 64 &&
-             hashing.sha256(proof.toUtf8()).toBase64() == '8JyMeBTBsLBEnczYWmFVqCTn3ksMcviZojufCdVEmT0=';
     }
 
     function hasActiveSessionDoc() {
@@ -70,62 +130,42 @@ service cloud.firestore {
              sessionData().uid == request.auth.uid &&
              sessionData().revoked == false &&
              sessionData().expiresAt > request.time &&
-             sessionData().role in ['owner', 'manager', 'accountant', 'cashier', 'viewer'];
+             sessionData().role == 'owner' &&
+             'accountKey' in sessionData().keys() &&
+             isValidSessionForRole(sessionData().role, sessionData().accountKey, sessionData());
     }
 
     function isOperatorSession() {
-      return isAuthorizedSession() &&
-             sessionData().role in ['owner', 'manager', 'accountant', 'cashier'];
+      return isAuthorizedSession();
     }
 
     function isFinancialEditorSession() {
-      return isAuthorizedSession() &&
-             sessionData().role in ['owner', 'manager', 'accountant'];
+      return isAuthorizedSession();
     }
 
     // 1. User Profiles (strictly isolated PII)
     match /users/{userId} {
-      function isValidUser(data) {
-        return data.keys().hasAll(['uid', 'email', 'role', 'createdAt', 'updatedAt']) &&
-               data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'role', 'createdAt', 'updatedAt']) &&
-               data.uid is string && data.uid.size() > 0 && data.uid.size() <= 128 &&
-               data.uid == request.auth.uid &&
-               data.email is string && data.email.size() > 0 && data.email.size() <= 256 &&
-               data.role in ['admin', 'accountant', 'cashier', 'viewer'] &&
-               data.createdAt is timestamp &&
-               data.updatedAt is timestamp &&
-               (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 128)) &&
-               (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 1024));
-      }
-
-      allow get: if isUser(userId) || isBootstrapAdmin();
-      allow list: if isBootstrapAdmin();
-      allow create: if isUser(userId) &&
-                       isValidId(userId) &&
-                       isValidUser(incoming()) &&
-                       incoming().createdAt == request.time &&
-                       incoming().updatedAt == request.time &&
-                       (incoming().role == 'viewer' || isBootstrapAdmin());
-      allow update: if isUser(userId) &&
-                       isValidId(userId) &&
-                       isValidUser(incoming()) &&
-                       incoming().uid == existing().uid &&
-                       incoming().createdAt == existing().createdAt &&
-                       incoming().updatedAt == request.time &&
-                       (incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'updatedAt']) ||
-                        isBootstrapAdmin());
-      allow delete: if isBootstrapAdmin() && isValidId(userId);
+      allow get: if isUser(userId) || isApprovedAdminEmail();
+      allow list: if isApprovedAdminEmail();
+      allow create: if false; // Strictly 2 approved admin accounts only; public/self-registration disabled
+      allow update: if false; // Strictly 2 approved admin accounts only
+      allow delete: if isApprovedAdminEmail() && isValidId(userId);
     }
 
-    // 2. Server-Verified Store Sessions (requires SHA-256 verified proof issued by /api/auth/login)
+    // 2. Dual-Verified Store Sessions (strictly bound to owner + approved admin_1/admin_2 email)
     match /store_sessions/{uid} {
       function isValidStoreSession(data) {
-        return data.keys().hasAll(['uid', 'role', 'deviceId', 'sessionProof', 'revoked', 'issuedAt', 'expiresAt', 'updatedAt']) &&
-               data.keys().hasOnly(['uid', 'role', 'deviceId', 'sessionProof', 'revoked', 'issuedAt', 'expiresAt', 'updatedAt']) &&
-               data.uid is string && data.uid == request.auth.uid &&
-               data.role in ['owner', 'manager', 'accountant', 'cashier', 'viewer'] &&
+        return data.keys().hasAll(['uid', 'role', 'accountKey', 'deviceId', 'sessionProof', 'revoked', 'issuedAt', 'expiresAt', 'updatedAt']) &&
+               data.keys().hasOnly(['uid', 'role', 'accountKey', 'accountName', 'accountEmail', 'deviceId', 'sessionProof', 'revoked', 'issuedAt', 'expiresAt', 'updatedAt']) &&
+               data.uid is string && data.uid.size() > 0 && data.uid.size() <= 128 &&
+               data.uid == request.auth.uid &&
+               data.role is string && data.role.size() <= 32 && data.role == 'owner' &&
+               data.accountKey is string && data.accountKey.size() <= 32 &&
+               data.accountKey in ['admin_1', 'admin_2'] &&
+               (!('accountName' in data) || (data.accountName is string && data.accountName.size() <= 128)) &&
+               isValidSessionForRole(data.role, data.accountKey, data) &&
                data.deviceId is string && isValidId(data.deviceId) &&
-               isValidSessionProof(data.sessionProof) &&
+               data.sessionProof is string && data.sessionProof.size() == 64 &&
                data.revoked is bool &&
                data.issuedAt is timestamp &&
                data.expiresAt is timestamp &&
@@ -134,7 +174,7 @@ service cloud.firestore {
       }
 
       allow get: if isSignedIn() && request.auth.uid == uid;
-      allow list: if isSignedIn() && existing().uid == request.auth.uid;
+      allow list: if false; // Sessions are always read directly by authenticated UID
       allow create: if isSignedIn() &&
                        request.auth.uid == uid &&
                        isValidId(uid) &&
@@ -147,9 +187,15 @@ service cloud.firestore {
                        isValidId(uid) &&
                        isValidStoreSession(incoming()) &&
                        incoming().uid == existing().uid &&
+                       incoming().role == existing().role &&
+                       incoming().accountKey == existing().accountKey &&
+                       (!('accountEmail' in existing()) || incoming().accountEmail == existing().accountEmail) &&
                        incoming().issuedAt == existing().issuedAt &&
-                       incoming().updatedAt == request.time;
-      allow delete: if isSignedIn() && request.auth.uid == uid;
+                       incoming().updatedAt == request.time &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'accountName', 'deviceId', 'sessionProof', 'revoked', 'expiresAt', 'updatedAt'
+                       ]);
+      allow delete: if false; // Prevent client delete+recreate session tampering; revoke via update instead
     }
 
     // 3. Shared Store State Manifest (atomic pointer to active complete versioned shards)
@@ -158,13 +204,14 @@ service cloud.firestore {
         return data.keys().hasAll(['id', 'userId', 'storageMode', 'chunkCount', 'totalChars', 'revision', 'createdAt', 'updatedAt']) &&
                data.keys().hasOnly([
                  'id', 'userId', 'version', 'activeVersionId', 'storageMode', 'chunkCount',
-                 'totalChars', 'revision', 'baseRevision', 'checksum', 'originDeviceId',
-                 'deviceId', 'schemaVersion', 'tombstonesCount', 'pendingConflictsCount',
-                 'dataJson', 'summary', 'createdAt', 'updatedAt'
+                 'totalChars', 'revision', 'baseRevision', 'baseCheckpointRev', 'deltaSeq',
+                 'checksum', 'originDeviceId', 'deviceId', 'schemaVersion', 'tombstonesCount',
+                 'pendingConflictsCount', 'dataJson', 'summary', 'createdAt', 'updatedAt'
                ]) &&
-               data.id is string && data.id == 'main_backup' &&
+               data.id is string && data.id.size() <= 128 && data.id == 'main_backup' &&
                data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128 &&
                data.userId == request.auth.uid &&
+               data.storageMode is string && data.storageMode.size() <= 32 &&
                data.storageMode in ['chunked_v2', 'inline_v1'] &&
                data.chunkCount is int && data.chunkCount >= 0 && data.chunkCount <= 200 &&
                data.totalChars is int && data.totalChars >= 0 && data.totalChars <= 50000000 &&
@@ -174,6 +221,8 @@ service cloud.firestore {
                (!('version' in data) || (data.version is string && data.version.size() <= 32)) &&
                (!('activeVersionId' in data) || (data.activeVersionId is string && data.activeVersionId.size() <= 64)) &&
                (!('baseRevision' in data) || (data.baseRevision is int && data.baseRevision >= 0)) &&
+               (!('baseCheckpointRev' in data) || (data.baseCheckpointRev is int && data.baseCheckpointRev >= 0)) &&
+               (!('deltaSeq' in data) || (data.deltaSeq is int && data.deltaSeq >= 0 && data.deltaSeq <= 500)) &&
                (!('checksum' in data) || (data.checksum is string && data.checksum.size() <= 128)) &&
                (!('originDeviceId' in data) || (data.originDeviceId is string && data.originDeviceId.size() <= 128)) &&
                (!('deviceId' in data) || (data.deviceId is string && data.deviceId.size() <= 128)) &&
@@ -200,9 +249,9 @@ service cloud.firestore {
                        incoming().revision >= existing().revision &&
                        incoming().diff(existing()).affectedKeys().hasOnly([
                          'userId', 'version', 'activeVersionId', 'storageMode', 'chunkCount',
-                         'totalChars', 'revision', 'baseRevision', 'checksum', 'originDeviceId',
-                         'deviceId', 'schemaVersion', 'tombstonesCount', 'pendingConflictsCount',
-                         'dataJson', 'summary', 'updatedAt'
+                         'totalChars', 'revision', 'baseRevision', 'baseCheckpointRev', 'deltaSeq',
+                         'checksum', 'originDeviceId', 'deviceId', 'schemaVersion', 'tombstonesCount',
+                         'pendingConflictsCount', 'dataJson', 'summary', 'updatedAt'
                        ]);
       allow delete: if false;
     }
@@ -216,7 +265,7 @@ service cloud.firestore {
                  'revision', 'checksum', 'payload', 'createdAt', 'updatedAt'
                ]) &&
                data.id is string && data.id == shardId && isValidShardId(data.id) &&
-               data.stateId is string && data.stateId == 'main_backup' &&
+               data.stateId is string && data.stateId.size() <= 128 && data.stateId == 'main_backup' &&
                data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128 &&
                data.userId == request.auth.uid &&
                data.shardIndex is int && data.shardIndex >= 0 && data.shardIndex <= 200 &&
@@ -265,10 +314,13 @@ service cloud.firestore {
                data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128 &&
                data.userId == request.auth.uid &&
                data.deviceName is string && data.deviceName.size() > 0 && data.deviceName.size() <= 128 &&
+               data.deviceType is string && data.deviceType.size() <= 32 &&
                data.deviceType in ['desktop', 'mobile', 'tablet'] &&
                data.browser is string && data.browser.size() <= 128 &&
                data.os is string && data.os.size() <= 128 &&
+               data.syncType is string && data.syncType.size() <= 32 &&
                data.syncType in ['firebase_push', 'firebase_pull', 'pull', 'push'] &&
+               data.syncStatus is string && data.syncStatus.size() <= 32 &&
                data.syncStatus in ['success', 'failed', 'pending', 'conflict'] &&
                data.createdAt is timestamp &&
                data.updatedAt is timestamp &&
@@ -280,8 +332,8 @@ service cloud.firestore {
                (!('lastSyncIso' in data) || (data.lastSyncIso is string && data.lastSyncIso.size() <= 64));
       }
 
-      allow get: if isAuthorizedSession() && isValidId(deviceId);
-      allow list: if isSignedIn() && existing().userId == request.auth.uid;
+      allow get: if isAuthorizedSession() && isValidId(deviceId) && existing().userId == request.auth.uid;
+      allow list: if isAuthorizedSession() && existing().userId == request.auth.uid;
       allow create: if isAuthorizedSession() &&
                        isValidId(deviceId) &&
                        isValidConnectedDevice(incoming()) &&
@@ -289,8 +341,10 @@ service cloud.firestore {
                        incoming().updatedAt == request.time;
       allow update: if isAuthorizedSession() &&
                        isValidId(deviceId) &&
+                       existing().userId == request.auth.uid &&
                        isValidConnectedDevice(incoming()) &&
                        incoming().deviceId == existing().deviceId &&
+                       incoming().userId == existing().userId &&
                        incoming().createdAt == existing().createdAt &&
                        incoming().updatedAt == request.time &&
                        incoming().diff(existing()).affectedKeys().hasOnly([
@@ -310,21 +364,23 @@ service cloud.firestore {
                  'localDeviceId', 'remoteDeviceId', 'status', 'resolution', 'createdAt', 'updatedAt'
                ]) &&
                data.id is string && isValidId(data.id) &&
-               data.userId is string && data.userId == request.auth.uid &&
+               data.userId is string && data.userId.size() <= 128 && data.userId == request.auth.uid &&
                data.table is string && data.table.size() <= 64 &&
                data.recordId is string && data.recordId.size() <= 128 &&
+               data.conflictType is string && data.conflictType.size() <= 32 &&
                data.conflictType in ['concurrent_edit', 'edit_vs_delete'] &&
+               data.status is string && data.status.size() <= 32 &&
                data.status in ['pending', 'resolved'] &&
                data.createdAt is timestamp &&
                data.updatedAt is timestamp &&
                (!('recordLabel' in data) || (data.recordLabel is string && data.recordLabel.size() <= 256)) &&
                (!('localDeviceId' in data) || (data.localDeviceId is string && data.localDeviceId.size() <= 128)) &&
                (!('remoteDeviceId' in data) || (data.remoteDeviceId is string && data.remoteDeviceId.size() <= 128)) &&
-               (!('resolution' in data) || data.resolution in ['local', 'remote', 'merged']);
+               (!('resolution' in data) || (data.resolution is string && data.resolution.size() <= 32 && data.resolution in ['local', 'remote', 'merged']));
       }
 
-      allow get: if isAuthorizedSession() && isValidId(conflictId);
-      allow list: if isSignedIn() && existing().userId == request.auth.uid;
+      allow get: if isAuthorizedSession() && isValidId(conflictId) && existing().userId == request.auth.uid;
+      allow list: if isAuthorizedSession() && existing().userId == request.auth.uid;
       allow create: if isOperatorSession() &&
                        isValidId(conflictId) &&
                        isValidSyncConflict(incoming()) &&
@@ -332,34 +388,78 @@ service cloud.firestore {
                        incoming().updatedAt == request.time;
       allow update: if isOperatorSession() &&
                        isValidId(conflictId) &&
+                       existing().userId == request.auth.uid &&
                        isValidSyncConflict(incoming()) &&
                        incoming().id == existing().id &&
+                       incoming().userId == existing().userId &&
                        incoming().createdAt == existing().createdAt &&
-                       incoming().updatedAt == request.time;
-      allow delete: if isFinancialEditorSession() && isValidId(conflictId);
+                       incoming().updatedAt == request.time &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'table', 'recordId', 'recordLabel', 'conflictType',
+                         'localDeviceId', 'remoteDeviceId', 'status', 'resolution', 'updatedAt'
+                       ]);
+      allow delete: if isFinancialEditorSession() && isValidId(conflictId) && existing().userId == request.auth.uid;
     }
 
     // 7. Immutable Cloud Audit Logs
     match /cloud_audit_logs/{logId} {
       function isValidAuditLog(data) {
         return data.keys().hasAll(['id', 'userId', 'action', 'details', 'createdAt']) &&
-               data.keys().hasOnly(['id', 'userId', 'action', 'entityType', 'details', 'createdAt']) &&
+               data.keys().hasOnly(['id', 'userId', 'accountKey', 'actorName', 'action', 'entityType', 'details', 'createdAt']) &&
                data.id is string && isValidId(data.id) &&
                data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128 &&
                data.userId == request.auth.uid &&
                data.action is string && data.action.size() > 0 && data.action.size() <= 64 &&
                data.details is string && data.details.size() > 0 && data.details.size() <= 1024 &&
                data.createdAt is timestamp &&
-               (!('entityType' in data) || (data.entityType is string && data.entityType.size() <= 64));
+               (!('entityType' in data) || (data.entityType is string && data.entityType.size() <= 64)) &&
+               (!('accountKey' in data) || (data.accountKey is string && data.accountKey.size() <= 32 && isAuthorizedAccountKey(data.accountKey))) &&
+               (!('actorName' in data) || (data.actorName is string && data.actorName.size() <= 128));
       }
 
       allow get: if isAuthorizedSession() && isValidId(logId) && existing().userId == request.auth.uid;
-      allow list: if isSignedIn() && existing().userId == request.auth.uid;
+      allow list: if isAuthorizedSession() && existing().userId == request.auth.uid;
       allow create: if isAuthorizedSession() &&
                        isValidId(logId) &&
                        isValidAuditLog(incoming()) &&
                        incoming().createdAt == request.time;
       allow update, delete: if false; // Immutable audit trail
+    }
+
+    // 8. Incremental Field-Level Store Deltas (write-unit optimization atop verified checkpoint)
+    match /store_deltas/{deltaId} {
+      function isValidStoreDelta(data) {
+        return data.keys().hasAll([
+                 'id', 'userId', 'deviceId', 'baseCheckpointRev', 'deltaSeq',
+                 'revision', 'payloadJson', 'checksum', 'opsCount', 'createdAt'
+               ]) &&
+               data.keys().hasOnly([
+                 'id', 'userId', 'deviceId', 'baseCheckpointRev', 'deltaSeq',
+                 'revision', 'payloadJson', 'checksum', 'opsCount', 'summary', 'createdAt'
+               ]) &&
+               data.id is string && data.id == deltaId && isValidDeltaId(data.id) &&
+               data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128 &&
+               data.userId == request.auth.uid &&
+               data.deviceId is string && isValidId(data.deviceId) &&
+               data.baseCheckpointRev is int && data.baseCheckpointRev >= 0 &&
+               data.deltaSeq is int && data.deltaSeq >= 1 && data.deltaSeq <= 500 &&
+               data.revision is int && data.revision >= 1 &&
+               data.payloadJson is string && data.payloadJson.size() > 0 && data.payloadJson.size() <= 650000 &&
+               data.checksum is string && data.checksum.size() > 0 && data.checksum.size() <= 128 &&
+               data.opsCount is int && data.opsCount >= 1 && data.opsCount <= 1000 &&
+               data.createdAt is timestamp &&
+               (!('summary' in data) || (data.summary is string && data.summary.size() <= 512));
+      }
+
+      allow get: if isAuthorizedSession() && isValidDeltaId(deltaId);
+      allow list: if false; // Fetched deterministically by baseCheckpointRev & deltaSeq
+      allow create: if isOperatorSession() &&
+                       isValidDeltaId(deltaId) &&
+                       isValidStoreDelta(incoming()) &&
+                       incoming().createdAt == request.time &&
+                       exists(/databases/$(database)/documents/store_state/main_backup);
+      allow update: if false; // Immutable incremental delta
+      allow delete: if isFinancialEditorSession() && isValidDeltaId(deltaId);
     }
   }
 }

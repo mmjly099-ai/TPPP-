@@ -24,7 +24,8 @@ import {
   Activity,
   Banknote,
   History,
-  FileSpreadsheet
+  FileSpreadsheet,
+  RefreshCw
 } from 'lucide-react';
 import { NavTab } from '../Navigation';
 import { useStore } from '../../context/StoreContext';
@@ -45,7 +46,7 @@ export const MobileAllSectionsSheet: React.FC<MobileAllSectionsSheetProps> = ({
   onSelectTab,
   onOpenBackup
 }) => {
-  const { orders, accounts, otherReceivables, customers, payments, auditLogs } = useStore();
+  const { orders, accounts, otherReceivables, customers, payments, auditLogs, returns } = useStore();
   const [searchTerm, setSearchTerm] = useState('');
 
   if (!isOpen) return null;
@@ -97,6 +98,14 @@ export const MobileAllSectionsSheet: React.FC<MobileAllSectionsSheetProps> = ({
           icon: ShoppingBag,
           badge: pendingOrdersCount > 0 ? `${pendingOrdersCount} قيد التنفيذ` : undefined,
           color: 'bg-emerald-50 text-emerald-700 border-emerald-200'
+        },
+        {
+          id: 'returns',
+          label: 'الاسترجاع والاستبدال',
+          description: 'اختيار الطلب والمبلغ والمحفظة المسحوبة وخصمها تلقائياً من الأرباح',
+          icon: RefreshCw,
+          badge: returns.filter(r => r.status !== 'cancelled').length > 0 ? `${returns.filter(r => r.status !== 'cancelled').length} عملية` : undefined,
+          color: 'bg-rose-50 text-rose-700 border-rose-200'
         },
         {
           id: 'couriers',

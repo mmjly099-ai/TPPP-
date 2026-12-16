@@ -37,6 +37,7 @@ import { useStore } from '../context/StoreContext';
 import { Order, Payment, Customer, Account } from '../types';
 import { numberToArabicWords } from '../utils/tafqeet';
 import { ReceiptModal } from './modals/ReceiptModal';
+import { ConfirmDialog } from './common/ConfirmDialog';
 
 interface InstallmentsViewProps {
   onEditPayment?: (payment: Payment) => void;
@@ -81,6 +82,7 @@ export const InstallmentsView: React.FC<InstallmentsViewProps> = ({
   const [editReceiptNumber, setEditReceiptNumber] = useState<string>('');
   const [editPaymentNotes, setEditPaymentNotes] = useState<string>('');
   const [isSavingEdit, setIsSavingEdit] = useState<boolean>(false);
+  const [deletingDuplicatePayment, setDeletingDuplicatePayment] = useState<Payment | null>(null);
 
   // Consolidation / Merge duplicate orders state
   const [isMergeOrdersModalOpen, setIsMergeOrdersModalOpen] = useState<boolean>(false);
@@ -523,9 +525,7 @@ export const InstallmentsView: React.FC<InstallmentsViewProps> = ({
 
   // Handler: Delete duplicate payment
   const handleDeleteDuplicatePayment = (pmt: Payment) => {
-    if (window.confirm(`هل أنت متأكد من حذف هذه الدفعة المكررة (#${pmt.receiptNumber || pmt.paymentNumber}) بمبلغ ${Number(pmt.amount).toLocaleString()} ر.ي واستعادة رصيد الطلب؟`)) {
-      deletePayment(pmt.id, { permanent: true });
-    }
+    setDeletingDuplicatePayment(pmt);
   };
 
   return (
@@ -2139,6 +2139,26 @@ export const InstallmentsView: React.FC<InstallmentsViewProps> = ({
           </div>
         </div>
       )}
+
+      <ConfirmDialog
+        isOpen={deletingDuplicatePayment !== null}
+        title="تأكيد حذف الدفعة المكررة"
+        message={
+          deletingDuplicatePayment
+            ? `هل أنت متأكد من حذف هذه الدفعة المكررة (#${deletingDuplicatePayment.receiptNumber || deletingDuplicatePayment.paymentNumber}) بمبلغ ${Number(deletingDuplicatePayment.amount).toLocaleString()} ر.ي واستعادة رصيد الطلب؟`
+            : ''
+        }
+        confirmLabel="نعم، حذف الدفعة"
+        cancelLabel="إلغاء"
+        variant="danger"
+        onConfirm={() => {
+          if (deletingDuplicatePayment) {
+            deletePayment(deletingDuplicatePayment.id, { permanent: true });
+          }
+          setDeletingDuplicatePayment(null);
+        }}
+        onCancel={() => setDeletingDuplicatePayment(null)}
+      />
 
     </div>
   );

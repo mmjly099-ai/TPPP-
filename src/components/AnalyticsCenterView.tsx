@@ -85,7 +85,8 @@ export const AnalyticsCenterView: React.FC<AnalyticsCenterViewProps> = ({ onNavi
     totalReceivables,
     getAccountBalance,
     getCustomerBalance,
-    payments
+    payments,
+    returns
   } = useStore();
 
   const [timeRange, setTimeRange] = useState<TimeRangeFilter>('ALL');
@@ -237,6 +238,7 @@ export const AnalyticsCenterView: React.FC<AnalyticsCenterViewProps> = ({ onNavi
     const periodShipments = shipments.filter(s => isDateInRange(s.createdAt));
     const periodBatches = purchaseBatches.filter(b => isDateInRange(b.purchaseDate || b.createdAt));
     const periodCampaigns = marketingCampaigns.filter(c => isDateInRange(c.startDate || c.createdAt));
+    const periodReturns = (returns || []).filter(r => r.status !== 'cancelled' && isDateInRange(r.returnDate || r.createdAt));
 
     return {
       orders: periodOrders,
@@ -244,9 +246,10 @@ export const AnalyticsCenterView: React.FC<AnalyticsCenterViewProps> = ({ onNavi
       transactions: periodTransactions,
       shipments: periodShipments,
       purchaseBatches: periodBatches,
-      marketingCampaigns: periodCampaigns
+      marketingCampaigns: periodCampaigns,
+      returns: periodReturns
     };
-  }, [orders, expenses, transactions, shipments, purchaseBatches, marketingCampaigns, timeRange, startDate, endDate]);
+  }, [orders, expenses, transactions, shipments, purchaseBatches, marketingCampaigns, returns, timeRange, startDate, endDate]);
 
   // Dynamic weighted average cost ratio from orders with recorded purchase costs
   const dynamicCostRatio = useMemo(() => {
@@ -309,21 +312,22 @@ export const AnalyticsCenterView: React.FC<AnalyticsCenterViewProps> = ({ onNavi
       return sum + (sub > 0 ? Math.round(sub * dynamicCostRatio) : 0);
     }, 0);
 
-    // 4. Operating Expenses
+    // 4. Operating Expenses & Returns/Exchanges
     const totalExpenseAmount = exps.reduce((sum, e) => sum + (parseFloat(String(e.amount || 0)) || 0), 0);
+    const totalReturnsAmount = (filteredData.returns || []).reduce((sum, r) => sum + (parseFloat(String(r.amount || 0)) || 0), 0);
     const totalShippingCosts = filteredData.shipments.reduce(
       (sum, s) => sum + (parseFloat(String(s.shippingCost || 0)) || 0),
       0
     );
 
-    // 5. Profitability & Margins (مجمل الربح وصافي الربح المحاسبي الدقيق)
+    // 5. Profitability & Margins (مجمل الربح وصافي الربح المحاسبي الدقيق بعد خصم المصاريف والمرتجعات)
     const grossProfit = Math.max(0, totalSales - totalPurchaseCost);
-    const netProfit = grossProfit - totalExpenseAmount;
+    const netProfit = grossProfit - totalExpenseAmount - totalReturnsAmount;
     const grossMarginPercent = totalSales > 0 ? Math.round((grossProfit / totalSales) * 100) : 0;
     const netProfitMarginPercent = totalSales > 0 ? Math.round((netProfit / totalSales) * 100) : 0;
 
-    // 6. Net Collected Cashflow (فائض التدفق النقدي المحصل فعلياً بعد تغطية كافة المصروفات)
-    const netCollectedCash = totalPaid - totalExpenseAmount;
+    // 6. Net Collected Cashflow (فائض التدفق النقدي المحصل فعلياً بعد تغطية المصروفات والمرتجعات)
+    const netCollectedCash = totalPaid - totalExpenseAmount - totalReturnsAmount;
 
     const aov = ords.length > 0 ? Math.round(totalSales / ords.length) : 0;
     const collectionRate = totalSales > 0 ? Math.round((totalPaid / totalSales) * 100) : 0;
@@ -348,6 +352,7 @@ export const AnalyticsCenterView: React.FC<AnalyticsCenterViewProps> = ({ onNavi
       debtorsCount,
       totalPurchaseCost,
       totalExpenseAmount,
+      totalReturnsAmount,
       totalShippingCosts,
       grossProfit,
       netProfit,
@@ -430,6 +435,27 @@ export const AnalyticsCenterView: React.FC<AnalyticsCenterViewProps> = ({ onNavi
       intervalMap[key].expenses += amt;
     });
 
+    (filteredData.returns || []).forEach(r => {
+      const dateStr = r.returnDate || r.createdAt;
+      if (!dateStr) return;
+      const d = new Date(dateStr);
+      if (isNaN(d.getTime())) return;
+
+      const key = isDaily
+        ? String(dateStr).slice(0, 10)
+        : `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+
+      const label = isDaily
+        ? `${d.getDate()} ${monthNamesAr[d.getMonth()]}`
+        : `${monthNamesAr[d.getMonth()]} ${d.getFullYear()}`;
+
+      if (!intervalMap[key]) {
+        intervalMap[key] = { label, sales: 0, expenses: 0, cost: 0, profit: 0, orderCount: 0 };
+      }
+      const amt = parseFloat(String(r.amount || 0)) || 0;
+      intervalMap[key].expenses += amt;
+    });
+
     // If no data in intervalMap, generate empty placeholders from the range
     if (Object.keys(intervalMap).length === 0) {
       if (isDaily && startDate && endDate) {
@@ -458,7 +484,7 @@ export const AnalyticsCenterView: React.FC<AnalyticsCenterViewProps> = ({ onNavi
       }
     }
 
-    // Compute exact profit: Sales - Cost - Expenses
+    // Compute exact profit: Sales - Cost - Expenses - Returns
     Object.keys(intervalMap).forEach(k => {
       const item = intervalMap[k];
       item.profit = Math.max(0, item.sales - item.cost - item.expenses);
@@ -474,7 +500,7 @@ export const AnalyticsCenterView: React.FC<AnalyticsCenterViewProps> = ({ onNavi
         profit: v.profit,
         orderCount: v.orderCount
       }));
-  }, [filteredData.orders, filteredData.expenses, startDate, endDate, timeRange, dynamicCostRatio]);
+  }, [filteredData.orders, filteredData.expenses, filteredData.returns, startDate, endDate, timeRange, dynamicCostRatio]);
 
   // Expenses Category Breakdown
   const expensesByCategory = useMemo(() => {
@@ -1064,6 +1090,14 @@ export const AnalyticsCenterView: React.FC<AnalyticsCenterViewProps> = ({ onNavi
                   -{kpis.totalExpenseAmount.toLocaleString()} ر.ي
                 </strong>
               </div>
+              {kpis.totalReturnsAmount > 0 && (
+                <div className="flex items-center justify-between text-slate-300">
+                  <span>الاسترجاع والاستبدال ({filteredData.returns.length} عملية):</span>
+                  <strong className="font-mono text-amber-300 font-bold">
+                    -{kpis.totalReturnsAmount.toLocaleString()} ر.ي
+                  </strong>
+                </div>
+              )}
               <div className="flex items-center justify-between text-slate-200 text-[11px] bg-blue-900/40 p-1.5 rounded-lg border border-blue-400/30">
                 <span className="font-bold text-blue-200">فائض التدفق النقدي المحصل:</span>
                 <strong className="font-mono text-emerald-300 font-bold">

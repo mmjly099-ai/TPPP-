@@ -19,6 +19,7 @@ import {
   AuditLog
 } from '../types';
 import { parseNumberSafe, parseDateSafe, normalizePhoneNumber } from './importValidator';
+import { getActiveActorInfo } from './authSession';
 
 const IMPORT_HISTORY_STORAGE_KEY = 'top_store_import_history';
 
@@ -94,7 +95,7 @@ export async function executeImportBatch(params: ExecuteImportParams): Promise<E
     mappings,
     deduplicationMode,
     fileInfo,
-    currentUser = 'المدير العام (مالك مجلي)',
+    currentUser = getActiveActorInfo().performedBy,
     onProgress
   } = params;
 

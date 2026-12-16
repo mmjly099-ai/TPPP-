@@ -24,9 +24,13 @@ import { WorkersView } from './components/WorkersView';
 import { FirebaseMonitorView } from './components/FirebaseMonitorView';
 import { AuditLogView } from './components/AuditLogView';
 import { CustomerStatementView } from './components/CustomerStatementView';
+import { ReturnsView } from './components/ReturnsView';
 import { SystemLockScreen } from './components/auth/SystemLockScreen';
 import { OfflineIndicator } from './components/common/OfflineIndicator';
-import { getActiveActorInfo, getAuthHeaders } from './utils/authSession';
+import { ErrorBoundary } from './components/common/ErrorBoundary';
+import { FIRESTORE_QUOTA_UPGRADE_URL } from './firebase/errors';
+import { getActiveActorInfo, getAuthHeaders, getAuthSession, isValidAdminSession } from './utils/authSession';
+import { setActiveTelemetryScreen } from './utils/firestoreMetrics';
 
 // Modals
 import { NewOrderModal } from './components/modals/NewOrderModal';
@@ -51,6 +55,31 @@ import { MobileAllSectionsSheet } from './components/mobile/MobileAllSectionsShe
 
 import { Customer, Order, Payment } from './types';
 
+const TAB_SECTION_TITLES: Record<NavTab, string> = {
+  dashboard: 'لوحة التحكم الرئيسية',
+  analytics: 'مركز التحليلات المتقدم',
+  orders: 'إدارة الطلبات',
+  returns: 'الاسترجاع والاستبدال',
+  couriers: 'المناديب والتوصيل',
+  installments: 'الدفعات وسندات القبض',
+  invoices: 'الفواتير والمستندات',
+  'purchase-batches': 'دفعات الشراء والموردين',
+  marketing: 'التسويق والعروض',
+  customers: 'سجل العملاء',
+  'customer-statement': 'كشف حساب العميل',
+  accounts: 'الحسابات والمحافظ المالية',
+  expenses: 'المصاريف والتشغيل',
+  workers: 'الموظفون والعمال',
+  shipments: 'الشحنات والطرود',
+  journal: 'القيود والمحاسبة',
+  receivables: 'الذمم المدينة الأخرى',
+  assistant: 'المساعد المحاسبي',
+  'data-import': 'استيراد البيانات',
+  'audit-log': 'سجل الرقابة والتدقيق',
+  'firebase-monitor': 'مراقبة المزامنة السحابية',
+  settings: 'إعدادات النظام'
+};
+
 const MainApp: React.FC = () => {
   const {
     data,
@@ -59,23 +88,43 @@ const MainApp: React.FC = () => {
     hasInitializedFromCloud,
     syncStatus,
     syncError,
+    pendingSyncCount,
+    dataFreshnessState,
+    lastConfirmedCloudSyncIso,
+    enterVerifiedDegradedMode,
+    syncWithServer,
     forceSyncNow,
     addAuditLog
   } = useStore();
-  const { logout: logoutFirebase, sessionAuthorized } = useFirebase();
+  const {
+    logout: logoutFirebase,
+    firebaseAuthenticated,
+    sessionAuthorized,
+    quotaExceeded,
+    cloudDbStatus,
+    authError,
+    cloudError
+  } = useFirebase();
   const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
   const [allowVerifiedOfflineView, setAllowVerifiedOfflineView] = useState(false);
+
+  useEffect(() => {
+    setActiveTelemetryScreen(activeTab);
+  }, [activeTab]);
 
   // System password lock state - Verified server-side on every login/visit
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
 
-  const handleLogout = () => {
+  const handleLogout = (revokeCloudSession: boolean = false) => {
     if (isAuthenticated) {
       const actor = getActiveActorInfo();
       addAuditLog(
         'LOGOUT',
         'session',
-        `تسجيل خروج / قفل النظام بصلاحية (${actor.actorRoleLabel}) من جهاز ${actor.deviceName}`
+        `تسجيل خروج / قفل النظام للحساب (${actor.performedBy}${actor.actorAccountKey ? ` - ${actor.actorAccountKey}` : ''}) من جهاز ${actor.deviceName}`,
+        null,
+        undefined,
+        { skipCloudSync: true }
       );
     }
     try {
@@ -85,7 +134,7 @@ const MainApp: React.FC = () => {
       console.warn('Error clearing auth session', e);
     }
     void fetch('/api/auth/logout', { method: 'POST', headers: getAuthHeaders() }).catch(() => {});
-    void logoutFirebase();
+    void logoutFirebase({ revokeCloudSession });
     setAllowVerifiedOfflineView(false);
     setIsAuthenticated(false);
   };
@@ -188,8 +237,8 @@ const MainApp: React.FC = () => {
     setIsTransferOpen(true);
   };
 
-  // Lock Screen Check
-  if (!isAuthenticated) {
+  // Lock Screen Check — strictly requires valid server-issued 2-admin in-memory session
+  if (!isAuthenticated || !isValidAdminSession(getAuthSession())) {
     return (
       <SystemLockScreen
         onUnlock={() => {
@@ -198,7 +247,10 @@ const MainApp: React.FC = () => {
           addAuditLog(
             'LOGIN',
             'session',
-            `تسجيل دخول إلى النظام بصلاحية (${actor.actorRoleLabel}) من جهاز ${actor.deviceName}`
+            `تسجيل دخول إلى النظام للحساب (${actor.performedBy}${actor.actorAccountKey ? ` - ${actor.actorAccountKey}` : ''}) من جهاز ${actor.deviceName}`,
+            null,
+            undefined,
+            { skipCloudSync: true }
           );
         }}
         syncTime={lastSyncTime}
@@ -206,11 +258,28 @@ const MainApp: React.FC = () => {
     );
   }
 
-  // Mandatory Cloud Firestore Hydration Gate:
-  // Never display stale/empty local data while Cloud Firestore latest revision is loading.
+  // Cloud Hydration & Verified Continuity Gate:
+  // Authentication is completely decoupled from database quota/network health:
+  // Once Firebase Auth succeeds, admins can ALWAYS access the dashboard even on a cold browser or quota outage,
+  // while stale/local/mirror data is explicitly flagged as non-live.
   const hasVerifiedCloudCache = Number(data?.cloudRevision || 0) > 0;
-  if (!hasInitializedFromCloud && !allowVerifiedOfflineView) {
-    const failedLoad = syncStatus === 'error' || syncStatus === 'offline' || !sessionAuthorized;
+  const isOfflineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
+  const isQuotaBlocked = syncStatus === 'quota_exceeded' || quotaExceeded;
+  const isDbDegraded =
+    isOfflineNow ||
+    isQuotaBlocked ||
+    syncStatus === 'offline' ||
+    syncStatus === 'error' ||
+    cloudDbStatus !== 'available';
+  const canContinueLocally =
+    firebaseAuthenticated && (hasVerifiedCloudCache || isDbDegraded);
+
+  if (!hasInitializedFromCloud && !allowVerifiedOfflineView && !canContinueLocally) {
+    const failedLoad =
+      syncStatus === 'error' ||
+      syncStatus === 'offline' ||
+      isQuotaBlocked ||
+      !sessionAuthorized;
     return (
       <div
         className="fixed inset-0 z-50 bg-gradient-to-br from-slate-900 via-slate-800 to-amber-950 flex items-center justify-center p-4"
@@ -225,16 +294,44 @@ const MainApp: React.FC = () => {
             />
           </div>
           <h2 className="text-lg font-black text-slate-900">
-            {failedLoad
-              ? 'تعذر جلب النسخة المحدثة من Cloud Firestore'
-              : 'جارٍ تحميل أحدث البيانات من Cloud Firestore...'}
+            {isQuotaBlocked
+              ? 'تم بلوغ الحصة اليومية المجانية لـ Firestore'
+              : !sessionAuthorized && authError
+              ? 'تعذر التحقق من جلسة السحابة — العمل المحلي متاح'
+              : failedLoad
+              ? 'تعذر الاتصال المباشر بـ Cloud Firestore حالياً'
+              : 'جارٍ التحقق وجلب أحدث البيانات من Cloud Firestore...'}
           </h2>
           <p className="text-xs text-slate-600 leading-relaxed">
             {failedLoad
-              ? syncError || 'يرجى التحقق من اتصال الإنترنت ثم إعادة المحاولة لضمان العمل على أحدث نسخة.'
+              ? syncError || cloudError || authError || 'يمكنك الدخول بوضع الاستمرارية الآمن (نسخة محلية/احتياطية) حتى عودة الاتصال السحابي.'
               : 'يتم الآن جلب ومطابقة كافة الأجزاء السحابية المحدثة والتحقق من Checksum قبل فتح لوحة التحكم.'}
           </p>
+          {isQuotaBlocked && (
+            <a
+              href={FIRESTORE_QUOTA_UPGRADE_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-block text-xs font-bold text-amber-700 hover:text-amber-900 underline"
+            >
+              فحص الحصة اليومية أو الترقية في Firebase Console
+            </a>
+          )}
           <div className="flex flex-col gap-2 pt-2">
+            {failedLoad && firebaseAuthenticated && (
+              <button
+                type="button"
+                onClick={() => {
+                  setAllowVerifiedOfflineView(true);
+                  void enterVerifiedDegradedMode();
+                }}
+                className="w-full py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer"
+              >
+                {hasVerifiedCloudCache
+                  ? `الدخول بالنسخة السحابية المحفوظة محلياً (إصدار ${data.cloudRevision})`
+                  : 'الدخول الآمن بوضع الاستمرارية (بدون حجب النظام)'}
+              </button>
+            )}
             {failedLoad && (
               <button
                 type="button"
@@ -244,18 +341,9 @@ const MainApp: React.FC = () => {
                 إعادة محاولة المزامنة الآن
               </button>
             )}
-            {failedLoad && hasVerifiedCloudCache && (
-              <button
-                type="button"
-                onClick={() => setAllowVerifiedOfflineView(true)}
-                className="w-full py-2.5 px-4 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold cursor-pointer"
-              >
-                الدخول بالنسخة السحابية المحفوظة محلياً (إصدار {data.cloudRevision})
-              </button>
-            )}
             <button
               type="button"
-              onClick={handleLogout}
+              onClick={() => handleLogout(false)}
               className="w-full py-2 px-4 rounded-xl text-slate-500 hover:text-slate-700 text-xs font-bold cursor-pointer"
             >
               تسجيل الخروج
@@ -310,12 +398,61 @@ const MainApp: React.FC = () => {
         onOpenAssistant={() => setActiveTab('assistant')}
         onOpenSystemManual={() => setIsSystemManualOpen(true)}
         onNavigate={setActiveTab}
-        onLock={handleLogout}
+        onLock={() => handleLogout(false)}
       />
 
       {/* Main Container with Mobile Bottom Nav Padding */}
       <main className="max-w-7xl w-full mx-auto px-3 sm:px-6 pt-3 pb-24 md:py-5 md:pb-8 space-y-4 md:space-y-5 flex-1">
-        
+
+        {/* Explicit Data Freshness Warning Banner when not confirmed live from Cloud Firestore */}
+        {dataFreshnessState !== 'live_cloud' && (
+          <div
+            className={`rounded-2xl border px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs ${
+              dataFreshnessState === 'empty_offline'
+                ? 'bg-rose-50 border-rose-300 text-rose-950'
+                : dataFreshnessState === 'server_mirror_fallback'
+                ? 'bg-sky-50 border-sky-300 text-sky-950'
+                : 'bg-amber-50 border-amber-300 text-amber-950'
+            }`}
+          >
+            <div className="space-y-0.5">
+              <div className="font-black">
+                {dataFreshnessState === 'server_mirror_fallback'
+                  ? 'وضع النسخة الاحتياطية للخادم — هذه البيانات من مرآة الخادم وليست قراءة حية مباشرة من Firestore'
+                  : dataFreshnessState === 'empty_offline'
+                  ? 'وضع مؤقت دون بيانات سحابية — تعذر الوصول إلى Firestore في متصفح جديد (تم حجب الحصة أو انقطع الاتصال)'
+                  : 'وضع الاستمرارية المحلي (بيانات محلية غير مؤكدة سحابياً الآن)'}
+              </div>
+              <div className="text-[11px] opacity-90">
+                {isQuotaBlocked
+                  ? 'سبب التوقف السحابي: بلوغ الحصة اليومية المجانية لـ Firestore. العمليات الجديدة تُحفظ محلياً في قائمة الانتظار بأمان.'
+                  : syncError || cloudError || 'تأكد من عدم اعتماد الأرصدة النهائية حتى تعود حالة المزامنة الحية.'}
+                {data.cloudRevision ? ` • آخر إصدار محفوظ: #${String(data.cloudRevision).slice(-8)}` : ''}
+                {lastConfirmedCloudSyncIso
+                  ? ` • آخر تأكيد سحابي: ${new Date(lastConfirmedCloudSyncIso).toLocaleString('ar-YE')}`
+                  : ''}
+                {pendingSyncCount > 0 ? ` • عمليات بانتظار الرفع: ${pendingSyncCount}` : ''}
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => void syncWithServer()}
+                className="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold cursor-pointer"
+              >
+                إعادة فحص السحابة
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('firebase-monitor')}
+                className="px-3 py-1.5 rounded-xl bg-white/80 hover:bg-white border border-current/25 text-[11px] font-bold cursor-pointer"
+              >
+                التفاصيل والاستهلاك
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Navigation Tabs */}
         <Navigation
           activeTab={activeTab}
@@ -326,6 +463,11 @@ const MainApp: React.FC = () => {
 
         {/* Dynamic View Rendering */}
         <div className="transition-all duration-200">
+          <ErrorBoundary
+            resetKey={activeTab}
+            sectionTitle={TAB_SECTION_TITLES[activeTab] || 'القسم الحالي'}
+            onNavigateHome={() => setActiveTab('dashboard')}
+          >
           {activeTab === 'dashboard' && (
             <Dashboard
               onNavigate={setActiveTab}
@@ -354,6 +496,10 @@ const MainApp: React.FC = () => {
               onViewInvoice={order => setInvoiceOrder(order)}
               onNavigate={setActiveTab}
             />
+          )}
+
+          {activeTab === 'returns' && (
+            <ReturnsView onOpenOrderInvoice={handleOpenOrderInvoice} />
           )}
 
           {activeTab === 'couriers' && <CouriersView />}
@@ -434,6 +580,7 @@ const MainApp: React.FC = () => {
           {activeTab === 'firebase-monitor' && <FirebaseMonitorView />}
 
           {activeTab === 'settings' && <SettingsView />}
+          </ErrorBoundary>
         </div>
       </main>
 
@@ -602,10 +749,14 @@ const MainApp: React.FC = () => {
 
 export default function App() {
   return (
-    <FirebaseProvider>
-      <StoreProvider>
-        <MainApp />
-      </StoreProvider>
-    </FirebaseProvider>
+    <ErrorBoundary sectionTitle="نواة النظام">
+      <FirebaseProvider>
+        <StoreProvider>
+          <ErrorBoundary sectionTitle="واجهة النظام الرئيسية">
+            <MainApp />
+          </ErrorBoundary>
+        </StoreProvider>
+      </FirebaseProvider>
+    </ErrorBoundary>
   );
 }

@@ -1,5 +1,6 @@
 import React, { useRef, useState, useEffect } from 'react';
 import { PenTool, RotateCcw, Check, Trash2, Upload, AlertCircle } from 'lucide-react';
+import { ConfirmDialog } from './ConfirmDialog';
 
 interface SignaturePadProps {
   initialSignature?: string;
@@ -19,6 +20,8 @@ export const SignaturePad: React.FC<SignaturePadProps> = ({
   const [lineWidth, setLineWidth] = useState(3);
   const [currentSignature, setCurrentSignature] = useState<string | undefined>(initialSignature);
   const [isEditing, setIsEditing] = useState(!initialSignature);
+  const [isConfirmDeleteOpen, setIsConfirmDeleteOpen] = useState(false);
+  const [noticeMessage, setNoticeMessage] = useState<string | null>(null);
 
   // Sync initialSignature if changed externally
   useEffect(() => {
@@ -129,7 +132,7 @@ export const SignaturePad: React.FC<SignaturePadProps> = ({
     if (!canvas) return;
 
     if (!hasDrawn) {
-      alert('يرجى رسم التوقيع أولاً في المساحة المخصصة قبل الحفظ.');
+      setNoticeMessage('يرجى رسم التوقيع أولاً في المساحة المخصصة قبل الحفظ.');
       return;
     }
 
@@ -140,12 +143,15 @@ export const SignaturePad: React.FC<SignaturePadProps> = ({
   };
 
   const handleDeleteSavedSignature = () => {
-    if (window.confirm('هل أنت متأكد من حذف التوقيع المعتمد؟ سيتم إزالته من الفواتير وكشوف الحسابات.')) {
-      setCurrentSignature(undefined);
-      setIsEditing(true);
-      setHasDrawn(false);
-      onClear?.();
-    }
+    setIsConfirmDeleteOpen(true);
+  };
+
+  const confirmDeleteSavedSignature = () => {
+    setIsConfirmDeleteOpen(false);
+    setCurrentSignature(undefined);
+    setIsEditing(true);
+    setHasDrawn(false);
+    onClear?.();
   };
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -153,7 +159,7 @@ export const SignaturePad: React.FC<SignaturePadProps> = ({
     if (!file) return;
 
     if (!file.type.startsWith('image/')) {
-      alert('يرجى اختيار ملف صورة صالح (PNG أو JPG)');
+      setNoticeMessage('يرجى اختيار ملف صورة صالح (PNG أو JPG)');
       return;
     }
 
@@ -331,6 +337,28 @@ export const SignaturePad: React.FC<SignaturePadProps> = ({
           </div>
         </div>
       )}
+
+      <ConfirmDialog
+        isOpen={isConfirmDeleteOpen}
+        title="تأكيد حذف التوقيع المعتمد"
+        message="هل أنت متأكد من حذف التوقيع المعتمد؟ سيتم إزالته من الفواتير وكشوف الحسابات."
+        confirmLabel="نعم، حذف التوقيع"
+        cancelLabel="إلغاء"
+        variant="danger"
+        onConfirm={confirmDeleteSavedSignature}
+        onCancel={() => setIsConfirmDeleteOpen(false)}
+      />
+
+      <ConfirmDialog
+        isOpen={noticeMessage !== null}
+        title="تنبيه التوقيع المالي"
+        message={noticeMessage || ''}
+        confirmLabel="حسناً"
+        hideCancel
+        variant="warning"
+        onConfirm={() => setNoticeMessage(null)}
+        onCancel={() => setNoticeMessage(null)}
+      />
     </div>
   );
 };

@@ -42,6 +42,11 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
   const [siteFilter, setSiteFilter] = useState('ALL');
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [paymentFilter, setPaymentFilter] = useState<'ALL' | 'paid' | 'partial' | 'unpaid'>('ALL');
+  const [visibleLimit, setVisibleLimit] = useState(60);
+
+  React.useEffect(() => {
+    setVisibleLimit(60);
+  }, [searchTerm, siteFilter, statusFilter, paymentFilter]);
 
   // Edit & Delete Modal states
   const [editingOrder, setEditingOrder] = useState<Order | null>(null);
@@ -274,7 +279,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {filteredOrders.map(order => {
+                {filteredOrders.slice(0, visibleLimit).map(order => {
                   return (
                     <tr key={order.id} className="hover:bg-slate-50/70 transition-colors">
                       <td className="py-3.5 px-4 font-mono font-bold text-slate-900">
@@ -395,6 +400,29 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                 })}
               </tbody>
             </table>
+          </div>
+        )}
+        {filteredOrders.length > visibleLimit && (
+          <div className="p-3 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="text-slate-600 font-semibold">
+              عرض {Math.min(visibleLimit, filteredOrders.length).toLocaleString()} من أصل {filteredOrders.length.toLocaleString()} طلب
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setVisibleLimit(prev => prev + 60)}
+                className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-bold cursor-pointer"
+              >
+                عرض 60 إضافية
+              </button>
+              <button
+                type="button"
+                onClick={() => setVisibleLimit(filteredOrders.length)}
+                className="px-3 py-1.5 rounded-lg bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 font-bold cursor-pointer"
+              >
+                عرض الكل
+              </button>
+            </div>
           </div>
         )}
       </div>

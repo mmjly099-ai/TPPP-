@@ -1,5 +1,5 @@
-// Top Store PWA Service Worker - v12.0
-const CACHE_NAME = 'topstore-cache-v12';
+// Top Store PWA Service Worker - v13.0
+const CACHE_NAME = 'topstore-cache-v13';
 
 const PRECACHE_ASSETS = [
   '/',

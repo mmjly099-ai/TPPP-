@@ -1,60 +1,70 @@
 import React, { useState, useEffect } from 'react';
-import { Lock, KeyRound, Eye, EyeOff, ShieldCheck, Smartphone, RefreshCw, AlertCircle, UserCheck } from 'lucide-react';
+import {
+  Lock,
+  KeyRound,
+  Eye,
+  EyeOff,
+  ShieldCheck,
+  Smartphone,
+  RefreshCw,
+  AlertCircle,
+  UserCheck,
+  Mail,
+  ArrowRight,
+  CheckCircle2
+} from 'lucide-react';
 import { PWAInstallButton } from '../common/PWAInstallButton';
 import { useFirebase } from '../../firebase/FirebaseContext';
-import { setAuthSession } from '../../utils/authSession';
-import { SyncAuthRole } from '../../types';
+import { setAuthSession, isValidAdminAccountKey, CloudAuthMode, getAuthSession } from '../../utils/authSession';
+import { AdminAccountKey } from '../../types';
 import topStoreLogo from '../../assets/logo';
-
-const FIRESTORE_PROOF_CONTEXT = 'TOP_STORE_FIRESTORE_SESSION_GATE_V1';
-const FIRESTORE_PROOF_SHA256_B64 = '8JyMeBTBsLBEnczYWmFVqCTn3ksMcviZojufCdVEmT0=';
-
-async function deriveAndVerifyClientProof(rawPassword: string): Promise<string | null> {
-  const normalized = String(rawPassword || '')
-    .replace(/[\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '')
-    .trim()
-    .toLowerCase();
-  if (!normalized || typeof window === 'undefined' || !window.crypto?.subtle) {
-    return null;
-  }
-  try {
-    const enc = new TextEncoder();
-    const key = await window.crypto.subtle.importKey(
-      'raw',
-      enc.encode(normalized),
-      { name: 'HMAC', hash: 'SHA-256' },
-      false,
-      ['sign']
-    );
-    const sig = await window.crypto.subtle.sign('HMAC', key, enc.encode(FIRESTORE_PROOF_CONTEXT));
-    const proofHex = Array.from(new Uint8Array(sig))
-      .map((b) => b.toString(16).padStart(2, '0'))
-      .join('');
-    const digest = await window.crypto.subtle.digest('SHA-256', enc.encode(proofHex));
-    const bytes = new Uint8Array(digest);
-    let bin = '';
-    for (let i = 0; i < bytes.length; i++) {
-      bin += String.fromCharCode(bytes[i]);
-    }
-    const digestB64 = btoa(bin);
-    return digestB64 === FIRESTORE_PROOF_SHA256_B64 ? proofHex : null;
-  } catch {
-    return null;
-  }
-}
 
 interface SystemLockScreenProps {
   onUnlock: () => void;
   syncTime?: string | null;
 }
 
+interface AuthPolicyStatus {
+  maxAccounts: number;
+  selfRegistrationEnabled: boolean;
+  configuredCount: number;
+  ready: boolean;
+  duplicateIdentifier?: boolean;
+  missingSlots?: string[];
+  cloudAuthMethod?: string;
+}
+
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
 export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) => {
-  const { connectCloudWithPasswordSession, authError } = useFirebase();
+  const {
+    connectCloudWithPasswordSession,
+    signInCloudWithGoogle,
+    signInCloudWithEmailPassword,
+    logout,
+    authError,
+    cloudAuthIssue
+  } = useFirebase();
+
+  const [step, setStep] = useState<'credentials' | 'cloud_auth'>('credentials');
+  const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
-  const [selectedRole, setSelectedRole] = useState<SyncAuthRole>('owner');
   const [showPassword, setShowPassword] = useState(false);
+
+  const [verifiedStep1, setVerifiedStep1] = useState<{
+    accountKey: AdminAccountKey;
+    accountName: string;
+    expectedEmail?: string;
+  } | null>(null);
+
+  const [firebaseEmail, setFirebaseEmail] = useState('');
+  const [firebasePassword, setFirebasePassword] = useState('');
+  const [showFirebasePassword, setShowFirebasePassword] = useState(false);
+  const [showEmailForm, setShowEmailForm] = useState(false);
+
   const [errorMsg, setErrorMsg] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [policyStatus, setPolicyStatus] = useState<AuthPolicyStatus | null>(null);
 
   useEffect(() => {
     if (authError) {
@@ -62,34 +72,91 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) 
     }
   }, [authError]);
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  useEffect(() => {
+    if (
+      step === 'cloud_auth' &&
+      (cloudAuthIssue === 'provider_disabled' ||
+        cloudAuthIssue === 'email_mismatch' ||
+        cloudAuthIssue === 'popup_blocked')
+    ) {
+      setShowEmailForm(true);
+    }
+  }, [cloudAuthIssue, step]);
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/auth/policy')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((json) => {
+        if (active && json && typeof json.maxAccounts === 'number') {
+          setPolicyStatus({
+            maxAccounts: json.maxAccounts,
+            selfRegistrationEnabled: Boolean(json.selfRegistrationEnabled),
+            configuredCount: Number(json.configuredCount || 0),
+            ready: Boolean(json.ready),
+            duplicateIdentifier: Boolean(json.duplicateIdentifier),
+            missingSlots: Array.isArray(json.missingSlots) ? json.missingSlots : [],
+            cloudAuthMethod: typeof json.cloudAuthMethod === 'string' ? json.cloudAuthMethod : undefined
+          });
+        }
+      })
+      .catch(() => {
+        // Policy fetch is advisory only; login itself always enforces server verification
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleStep1Submit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg('');
     setIsSubmitting(true);
 
-    const trimmed = password.replace(/[\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '').trim();
-    if (!trimmed) {
+    const cleanIdentifier = identifier
+      .replace(/[\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '')
+      .trim();
+    const trimmedPassword = password
+      .replace(/[\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '')
+      .trim();
+
+    if (!cleanIdentifier) {
       setIsSubmitting(false);
-      setErrorMsg('يرجى إدخال كلمة مرور النظام.');
+      setErrorMsg('يرجى إدخال معرّف الحساب الإداري المعتمد.');
+      return;
+    }
+
+    if (!trimmedPassword) {
+      setIsSubmitting(false);
+      setErrorMsg('يرجى إدخال كلمة المرور.');
       return;
     }
 
     let token = '';
-    let role: SyncAuthRole = selectedRole;
+    let accountKey: AdminAccountKey = 'admin_1';
+    let accountId = '';
+    let accountName = '';
+    let resolvedIdentifier = cleanIdentifier;
+    let expectedEmail = '';
     let firebaseProof = '';
+    let firebaseCustomToken = '';
+    let cloudAuthMode: CloudAuthMode = 'firebase_client_auth';
+    let firebaseUid = '';
     let issuedAtMs = Date.now();
     let expiresAtMs = issuedAtMs + 24 * 60 * 60 * 1000;
-    let usedFallbackVerifier = false;
 
     try {
       const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-      const timeoutId = controller ? setTimeout(() => controller.abort(), 2500) : null;
+      const timeoutId = controller ? setTimeout(() => controller.abort(), 5000) : null;
       let res: Response;
       try {
         res = await fetch('/api/auth/login', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ password: trimmed, role: selectedRole }),
+          body: JSON.stringify({
+            identifier: cleanIdentifier,
+            password: trimmedPassword
+          }),
           ...(controller ? { signal: controller.signal } : {})
         });
       } finally {
@@ -99,36 +166,41 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) 
       const contentType = res.headers.get('content-type') || '';
       const json = contentType.includes('application/json') ? await res.json().catch(() => null) : null;
 
-      if (res.ok && json?.success && json?.token && json?.firebaseProof) {
+      if (
+        res.ok &&
+        json?.success &&
+        json?.token &&
+        json?.role === 'owner' &&
+        isValidAdminAccountKey(json?.accountKey) &&
+        json?.accountName
+      ) {
         token = String(json.token);
-        role = (json.role as SyncAuthRole) || selectedRole;
-        firebaseProof = String(json.firebaseProof);
+        accountKey = json.accountKey;
+        accountId = String(json.accountId || json.accountKey);
+        accountName = String(json.accountName).trim();
+        resolvedIdentifier = String(json.identifier || cleanIdentifier).trim();
+        expectedEmail = typeof json.expectedEmail === 'string' ? json.expectedEmail.trim().toLowerCase() : '';
+        cloudAuthMode = json.cloudAuthMode === 'custom_token' ? 'custom_token' : 'firebase_client_auth';
+        firebaseProof = String(json.firebaseProof || '');
+        firebaseCustomToken = String(json.firebaseCustomToken || '');
+        firebaseUid = String(json.firebaseUid || '');
         issuedAtMs = Number(json.issuedAtMs || issuedAtMs);
         expiresAtMs = Number(json.expiresAtMs || expiresAtMs);
-      } else if ((res.status === 401 || res.status === 429) && json?.message) {
-        setIsSubmitting(false);
-        setErrorMsg(String(json.message));
-        return;
       } else {
-        // Backend endpoint unavailable (e.g., static deploy / shared URL / SPA rewrite / 502) -> fallback to WebCrypto proof verifier
-        usedFallbackVerifier = true;
+        setIsSubmitting(false);
+        setErrorMsg(
+          json?.message
+            ? String(json.message)
+            : 'تعذر التحقق من بيانات الحساب عبر الخادم. تأكد من المعرّف وكلمة المرور.'
+        );
+        return;
       }
     } catch {
-      // Network error / timeout / offline PWA / sleeping backend -> fallback to WebCrypto proof verifier
-      usedFallbackVerifier = true;
+      setIsSubmitting(false);
+      setErrorMsg('تعذر الوصول إلى خادم التحقق. يرجى التأكد من الاتصال ثم إعادة المحاولة.');
+      return;
     }
 
-    if (usedFallbackVerifier) {
-      const derived = await deriveAndVerifyClientProof(trimmed);
-      if (!derived) {
-        setIsSubmitting(false);
-        setErrorMsg('كلمة المرور غير صحيحة');
-        return;
-      }
-      firebaseProof = derived;
-    }
-
-    // Store Bearer token & Firebase proof strictly in JS memory (never localStorage/sessionStorage)
     try {
       localStorage.removeItem('topstore_auth_session');
       sessionStorage.removeItem('topstore_session_auth');
@@ -136,43 +208,96 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) 
 
     setAuthSession({
       token,
-      role,
+      role: 'owner',
+      accountKey,
+      accountId,
+      accountName,
+      identifier: resolvedIdentifier,
+      ...(expectedEmail ? { expectedEmail } : {}),
       firebaseProof,
+      ...(firebaseCustomToken ? { firebaseCustomToken } : {}),
+      ...(firebaseUid ? { uid: firebaseUid } : {}),
+      cloudAuthMode,
       issuedAtMs,
       expiresAtMs
     });
 
-    // Establish Firebase Auth & verified store_sessions/{uid} gate before unlocking
-    const cloudConnected = await connectCloudWithPasswordSession(firebaseProof, role);
+    const candidateEmail =
+      expectedEmail || (EMAIL_PATTERN.test(cleanIdentifier.toLowerCase()) ? cleanIdentifier.toLowerCase() : '');
 
-    if (!cloudConnected) {
-      // If device is offline and already has a verified local cloud cache, unlock into App's offline hydration gate
-      const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
-      let hasLocalCloudCache = false;
-      try {
-        const cachedRaw = localStorage.getItem('top_store_app_data_v5_cloud');
-        if (cachedRaw) {
-          const parsed = JSON.parse(cachedRaw);
-          hasLocalCloudCache = Number(parsed?.cloudRevision || 0) > 0;
-        }
-      } catch {}
+    const cloudConnected = await connectCloudWithPasswordSession(
+      firebaseProof,
+      'owner',
+      firebaseCustomToken || undefined,
+      accountKey,
+      accountName,
+      cloudAuthMode === 'firebase_client_auth'
+        ? {
+            email: candidateEmail || undefined,
+            password: trimmedPassword,
+            silentAttempt: true
+          }
+        : undefined
+    );
 
-      if (isOffline && hasLocalCloudCache) {
-        setIsSubmitting(false);
-        onUnlock();
-        return;
-      }
-
+    if (cloudConnected) {
       setIsSubmitting(false);
-      setErrorMsg(
-        authError ||
-          'تعذر تأسيس جلسة المزامنة مع Cloud Firestore. تأكد من الاتصال بالإنترنت ثم أعد المحاولة.'
-      );
+      onUnlock();
       return;
     }
 
     setIsSubmitting(false);
-    onUnlock();
+    if (cloudAuthMode === 'firebase_client_auth' || Boolean(expectedEmail)) {
+      setVerifiedStep1({
+        accountKey,
+        accountName,
+        ...(expectedEmail ? { expectedEmail } : {})
+      });
+      setFirebaseEmail(expectedEmail || candidateEmail);
+      setFirebasePassword('');
+      setStep('cloud_auth');
+      return;
+    }
+
+    // authError (if any) is synced automatically via useEffect([authError]) without stale closure overwrite
+  };
+
+  const handleGoogleDualAuth = async () => {
+    setErrorMsg('');
+    setIsSubmitting(true);
+    const ok = await signInCloudWithGoogle();
+    setIsSubmitting(false);
+    if (ok) {
+      onUnlock();
+    }
+  };
+
+  const handleEmailPasswordDualAuth = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg('');
+    setIsSubmitting(true);
+    const targetEmail = verifiedStep1?.expectedEmail || firebaseEmail;
+    const ok = await signInCloudWithEmailPassword(targetEmail, firebasePassword);
+    setIsSubmitting(false);
+    if (ok) {
+      onUnlock();
+    }
+  };
+
+  const handleBackToCredentials = async () => {
+    setErrorMsg('');
+    const currentMem = getAuthSession();
+    if (currentMem?.token) {
+      await fetch('/api/auth/logout', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${currentMem.token}` }
+      }).catch(() => {});
+    }
+    await logout({ revokeCloudSession: false });
+    setVerifiedStep1(null);
+    setFirebasePassword('');
+    setShowEmailForm(false);
+    setStep('credentials');
   };
 
   return (
@@ -208,119 +333,296 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) 
               </div>
               <div className="text-right min-w-0">
                 <div className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
-                  <span>تزامن سحابي فوري موحد</span>
+                  <span>تزامن سحابي فوري بتحقق مزدوج</span>
                   <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
                 </div>
                 <p className="text-[11px] text-slate-500 truncate">
-                  Cloud Firestore هو المصدر الرئيسي لكافة الأجهزة
+                  دخول محصور لحسابين إداريين معتمدين فقط بصلاحيات كاملة
                 </p>
               </div>
             </div>
             <PWAInstallButton />
           </div>
 
-          <form onSubmit={handleSubmit} className="space-y-4">
-            <div className="space-y-1.5">
-              <label className="text-xs font-bold text-slate-700 flex items-center justify-between">
-                <span>دور المستخدم / الصلاحية</span>
-                <span className="text-[11px] text-slate-400 font-normal">مربوط بصلاحيات السحابة</span>
-              </label>
-              <div className="relative">
-                <div className="absolute right-3.5 top-3 text-slate-400">
-                  <UserCheck className="w-4 h-4" />
-                </div>
-                <select
-                  value={selectedRole}
-                  onChange={(e) => setSelectedRole(e.target.value as SyncAuthRole)}
-                  className="w-full pr-10 pl-4 py-2.5 text-xs font-bold rounded-xl border border-slate-200 bg-slate-50/50 focus:bg-white focus:border-amber-500 text-slate-800"
-                >
-                  <option value="owner">المالك / المدير العام (صلاحية كاملة)</option>
-                  <option value="accountant">محاسب (القيود والمالية والتسويات)</option>
-                  <option value="manager">مدير تشغيل (الطلبات والشحنات والعملاء)</option>
-                  <option value="cashier">أمين صندوق (سندات القبض والمصاريف)</option>
-                  <option value="viewer">مشاهد فقط (استعراض بدون تعديل)</option>
-                </select>
-              </div>
-            </div>
-
-            <div className="space-y-1.5">
-              <label className="text-xs font-bold text-slate-700 flex items-center justify-between">
-                <span>كلمة مرور النظام</span>
-                <span className="text-[11px] text-slate-400 font-normal">يتم التحقق عبر الخادم المشفر</span>
-              </label>
-
-              <div className="relative">
-                <div className="absolute right-3.5 top-3.5 text-slate-400">
-                  <KeyRound className="w-4 h-4" />
-                </div>
-
-                <input
-                  type={showPassword ? 'text' : 'password'}
-                  dir="ltr"
-                  required
-                  autoCapitalize="none"
-                  autoCorrect="off"
-                  spellCheck={false}
-                  autoComplete="current-password"
-                  placeholder="أدخل كلمة المرور..."
-                  value={password}
-                  onChange={(e) => {
-                    setPassword(e.target.value);
-                    if (errorMsg) setErrorMsg('');
-                  }}
-                  className={`w-full pr-10 pl-11 py-3 text-sm rounded-xl border bg-slate-50/50 focus:bg-white transition-all font-mono tracking-wider text-left placeholder:text-right ${
-                    errorMsg
-                      ? 'border-rose-400 focus:border-rose-500 focus:ring-2 focus:ring-rose-100 text-rose-900'
-                      : 'border-slate-200 focus:border-amber-500 focus:ring-2 focus:ring-amber-100 text-slate-800'
-                  }`}
-                />
-
-                <button
-                  type="button"
-                  onClick={() => setShowPassword(!showPassword)}
-                  className="absolute left-3.5 top-3.5 text-slate-400 hover:text-slate-600 cursor-pointer p-0.5"
-                  title={showPassword ? 'إخفاء كلمة المرور' : 'إظهار كلمة المرور'}
-                >
-                  {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                </button>
-              </div>
-
-              {errorMsg && (
-                <div className="flex items-center gap-1.5 text-xs text-rose-600 font-bold pt-1">
-                  <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                  <span>{errorMsg}</span>
-                </div>
-              )}
-            </div>
-
-            <div className="p-3 bg-amber-50/70 border border-amber-200/60 rounded-xl flex items-start gap-2.5 text-xs text-amber-950">
-              <Lock className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+          {policyStatus && !policyStatus.ready && (
+            <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl flex items-start gap-2 text-xs text-rose-800">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600" />
               <div className="leading-relaxed">
-                <span className="font-bold block text-slate-800">حماية وتفويض سحابي متكامل</span>
-                <span className="text-[11px] text-slate-600">
-                  يتم التحقق من كلمة المرور على الخادم وإصدار تفويض جلسة موثوق لقاعدة Cloud Firestore بدون تخزين كلمات مرور في المتصفح.
+                <span className="font-bold block">إعدادات الحسابات الإدارية على الخادم غير مكتملة</span>
+                <span className="text-[11px] text-rose-700">
+                  {policyStatus.duplicateIdentifier
+                    ? 'يوجد تعارض في معرّفات أو عناوين البريد الخاصة بالحسابين الإداريين في متغيرات البيئة.'
+                    : 'يجب ضبط متغيرات البيئة الخاصة بالحسابين الإداريين (Admin 1 و Admin 2) قبل تفعيل الدخول.'}
                 </span>
               </div>
             </div>
+          )}
 
-            <button
-              type="submit"
-              disabled={isSubmitting}
-              className="w-full py-3.5 px-4 rounded-2xl bg-gradient-to-r from-amber-500 via-amber-600 to-amber-500 hover:from-amber-600 hover:to-amber-600 text-white text-sm font-bold shadow-lg shadow-amber-500/25 transition-all transform active:scale-[0.99] cursor-pointer flex items-center justify-center gap-2 disabled:opacity-75"
-            >
-              {isSubmitting ? (
-                <>
-                  <RefreshCw className="w-4 h-4 animate-spin" />
-                  <span>جارٍ التحقق السحابي والمزامنة...</span>
-                </>
-              ) : (
-                <>
-                  <ShieldCheck className="w-4 h-4" />
-                  <span>دخول النظام ومزامنة أحدث البيانات</span>
-                </>
+          {step === 'credentials' ? (
+            <form onSubmit={handleStep1Submit} className="space-y-4">
+              <div className="p-2.5 bg-slate-50 border border-slate-200/80 rounded-xl text-[11px] text-slate-600 font-medium text-center">
+                الخطوة 1 من 2: التحقق من معرّف الحساب وكلمة المرور على الخادم (يمنع إنشاء حساب ثالث).
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-bold text-slate-700 flex items-center justify-between">
+                  <span>معرّف الحساب الإداري</span>
+                  <span className="text-[11px] text-slate-400 font-normal">حساب 1 أو حساب 2</span>
+                </label>
+
+                <div className="relative">
+                  <div className="absolute right-3.5 top-3.5 text-slate-400">
+                    <UserCheck className="w-4 h-4" />
+                  </div>
+
+                  <input
+                    type="text"
+                    dir="ltr"
+                    required
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    autoComplete="username"
+                    placeholder="أدخل معرّف الحساب الإداري..."
+                    value={identifier}
+                    onChange={(e) => {
+                      setIdentifier(e.target.value);
+                      if (errorMsg) setErrorMsg('');
+                    }}
+                    className="w-full pr-10 pl-4 py-3 text-sm rounded-xl border border-slate-200 bg-slate-50/50 focus:bg-white focus:border-amber-500 focus:ring-2 focus:ring-amber-100 text-slate-800 transition-all font-mono text-left placeholder:text-right"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-bold text-slate-700 flex items-center justify-between">
+                  <span>كلمة المرور</span>
+                  <span className="text-[11px] text-slate-400 font-normal">تحقق مشفر عبر الخادم</span>
+                </label>
+
+                <div className="relative">
+                  <div className="absolute right-3.5 top-3.5 text-slate-400">
+                    <KeyRound className="w-4 h-4" />
+                  </div>
+
+                  <input
+                    type={showPassword ? 'text' : 'password'}
+                    dir="ltr"
+                    required
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    autoComplete="current-password"
+                    placeholder="أدخل كلمة المرور..."
+                    value={password}
+                    onChange={(e) => {
+                      setPassword(e.target.value);
+                      if (errorMsg) setErrorMsg('');
+                    }}
+                    className={`w-full pr-10 pl-11 py-3 text-sm rounded-xl border bg-slate-50/50 focus:bg-white transition-all font-mono tracking-wider text-left placeholder:text-right ${
+                      errorMsg
+                        ? 'border-rose-400 focus:border-rose-500 focus:ring-2 focus:ring-rose-100 text-rose-900'
+                        : 'border-slate-200 focus:border-amber-500 focus:ring-2 focus:ring-amber-100 text-slate-800'
+                    }`}
+                  />
+
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword(!showPassword)}
+                    className="absolute left-3.5 top-3.5 text-slate-400 hover:text-slate-600 cursor-pointer p-0.5"
+                    title={showPassword ? 'إخفاء كلمة المرور' : 'إظهار كلمة المرور'}
+                  >
+                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+
+                {errorMsg && (
+                  <div className="flex items-start gap-1.5 text-xs text-rose-600 font-bold pt-1">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                    <span>{errorMsg}</span>
+                  </div>
+                )}
+              </div>
+
+              <div className="p-3 bg-amber-50/70 border border-amber-200/60 rounded-xl flex items-start gap-2.5 text-xs text-amber-950">
+                <Lock className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                <div className="leading-relaxed">
+                  <span className="font-bold block text-slate-800">حماية وتفويض مزدوج صارم</span>
+                  <span className="text-[11px] text-slate-600">
+                    يتم التحقق من بيانات الحساب عبر الخادم ثم توثيق الهوية السحابية عبر Firebase لحماية جميع السجلات.
+                  </span>
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={isSubmitting}
+                className="w-full py-3.5 px-4 rounded-2xl bg-gradient-to-r from-amber-500 via-amber-600 to-amber-500 hover:from-amber-600 hover:to-amber-600 text-white text-sm font-bold shadow-lg shadow-amber-500/25 transition-all transform active:scale-[0.99] cursor-pointer flex items-center justify-center gap-2 disabled:opacity-75"
+              >
+                {isSubmitting ? (
+                  <>
+                    <RefreshCw className="w-4 h-4 animate-spin" />
+                    <span>جارٍ التحقق الخادمي والسحابي...</span>
+                  </>
+                ) : (
+                  <>
+                    <ShieldCheck className="w-4 h-4" />
+                    <span>دخول النظام ومزامنة أحدث البيانات</span>
+                  </>
+                )}
+              </button>
+            </form>
+          ) : (
+            <div className="space-y-4">
+              <div className="p-3.5 bg-emerald-50 border border-emerald-200 rounded-2xl space-y-1">
+                <div className="flex items-center gap-2 text-xs font-bold text-emerald-900">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                  <span>تم اجتياز التحقق الخادمي: {verifiedStep1?.accountName}</span>
+                </div>
+                {verifiedStep1?.expectedEmail && (
+                  <p className="text-[11px] text-emerald-800 pr-6 font-mono" dir="ltr">
+                    {verifiedStep1.expectedEmail}
+                  </p>
+                )}
+              </div>
+
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-700 leading-relaxed">
+                <span className="font-bold block text-slate-900 mb-0.5">
+                  الخطوة 2 من 2: تأكيد الهوية السحابية (Firebase Auth)
+                </span>
+                <span className="text-[11px] text-slate-600">
+                  يرجى المصادقة بالبريد الإلكتروني الإداري المعتمد نفسه عبر Google أو البريد وكلمة المرور لتفعيل المزامنة الآمنة.
+                </span>
+              </div>
+
+              {errorMsg && (
+                <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl flex items-start gap-2 text-xs text-rose-700 font-bold">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600" />
+                  <span className="leading-relaxed">{errorMsg}</span>
+                </div>
               )}
-            </button>
-          </form>
+
+              {cloudAuthIssue === 'unauthorized_domain' && typeof window !== 'undefined' && (
+                <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-[11px] text-amber-900 leading-relaxed">
+                  <span className="font-bold block mb-0.5">إجراء مطلوب في Firebase Console:</span>
+                  أضف النطاق <span className="font-mono font-bold" dir="ltr">{window.location.hostname}</span> إلى{' '}
+                  <span className="font-mono" dir="ltr">Authentication → Settings → Authorized domains</span>.
+                </div>
+              )}
+
+              {cloudAuthIssue === 'email_missing_on_server' && (
+                <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-[11px] text-amber-900 leading-relaxed">
+                  <span className="font-bold block mb-0.5">إجراء مطلوب في إعدادات الخادم (Secrets):</span>
+                  اضبط البريد السحابي للحساب عبر{' '}
+                  <span className="font-mono" dir="ltr">TOPSTORE_ADMIN1_EMAIL</span> أو{' '}
+                  <span className="font-mono" dir="ltr">TOPSTORE_ADMIN2_EMAIL</span> لربط الحساب بالتحقق المزدوج.
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={handleGoogleDualAuth}
+                disabled={isSubmitting}
+                className="w-full py-3.5 px-4 rounded-2xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-bold shadow-md transition-all cursor-pointer flex items-center justify-center gap-2.5 disabled:opacity-70"
+              >
+                {isSubmitting ? (
+                  <>
+                    <RefreshCw className="w-4 h-4 animate-spin" />
+                    <span>جارٍ تأكيد الهوية عبر Firebase...</span>
+                  </>
+                ) : (
+                  <>
+                    <ShieldCheck className="w-4 h-4 text-amber-400" />
+                    <span>تأكيد الدخول عبر حساب Google المعتمد</span>
+                  </>
+                )}
+              </button>
+
+              <div className="pt-1">
+                <button
+                  type="button"
+                  onClick={() => setShowEmailForm((v) => !v)}
+                  className="w-full text-center text-xs font-bold text-amber-700 hover:text-amber-800 py-1.5 cursor-pointer"
+                >
+                  {showEmailForm
+                    ? 'إخفاء نموذج البريد الإلكتروني وكلمة المرور'
+                    : 'أو التحقق عبر البريد الإلكتروني وكلمة مرور Firebase'}
+                </button>
+
+                {showEmailForm && (
+                  <form onSubmit={handleEmailPasswordDualAuth} className="mt-3 space-y-3 p-3.5 bg-slate-50 rounded-2xl border border-slate-200">
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-bold text-slate-700 block">
+                        البريد الإلكتروني الإداري في Firebase
+                      </label>
+                      <div className="relative">
+                        <div className="absolute right-3 top-2.5 text-slate-400">
+                          <Mail className="w-4 h-4" />
+                        </div>
+                        <input
+                          type="email"
+                          dir="ltr"
+                          required
+                          readOnly={Boolean(verifiedStep1?.expectedEmail)}
+                          value={verifiedStep1?.expectedEmail || firebaseEmail}
+                          onChange={(e) => setFirebaseEmail(e.target.value)}
+                          placeholder="admin@gmail.com"
+                          className={`w-full pr-9 pl-3 py-2 text-xs rounded-xl border border-slate-200 font-mono text-left ${
+                            verifiedStep1?.expectedEmail ? 'bg-slate-100 text-slate-600' : 'bg-white text-slate-800'
+                          }`}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-bold text-slate-700 block">
+                        كلمة مرور حساب Firebase Auth
+                      </label>
+                      <div className="relative">
+                        <div className="absolute right-3 top-2.5 text-slate-400">
+                          <KeyRound className="w-4 h-4" />
+                        </div>
+                        <input
+                          type={showFirebasePassword ? 'text' : 'password'}
+                          dir="ltr"
+                          required
+                          value={firebasePassword}
+                          onChange={(e) => setFirebasePassword(e.target.value)}
+                          placeholder="كلمة مرور Firebase..."
+                          className="w-full pr-9 pl-9 py-2 text-xs rounded-xl border border-slate-200 bg-white text-slate-800 font-mono text-left placeholder:text-right"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowFirebasePassword((v) => !v)}
+                          className="absolute left-2.5 top-2 text-slate-400 hover:text-slate-600 cursor-pointer p-0.5"
+                        >
+                          {showFirebasePassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        </button>
+                      </div>
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={isSubmitting}
+                      className="w-full py-2.5 px-3 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold cursor-pointer disabled:opacity-70"
+                    >
+                      تأكيد بالبريد الإلكتروني وكلمة المرور
+                    </button>
+                  </form>
+                )}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => void handleBackToCredentials()}
+                disabled={isSubmitting}
+                className="w-full py-2 px-3 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-600 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <ArrowRight className="w-3.5 h-3.5" />
+                <span>العودة وتغيير الحساب الإداري</span>
+              </button>
+            </div>
+          )}
 
           <div className="pt-2 border-t border-slate-100 text-center">
             <p className="text-[11px] text-slate-400">
