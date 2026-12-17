@@ -5,8 +5,32 @@ import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type } from '@google/genai';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+const SERVER_FILENAME = (() => {
+  try {
+    if (typeof __filename === 'string' && __filename) return __filename;
+  } catch {}
+  try {
+    if (typeof import.meta !== 'undefined' && typeof import.meta.url === 'string' && import.meta.url) {
+      return fileURLToPath(import.meta.url);
+    }
+  } catch {}
+  return path.resolve(process.cwd(), 'server.ts');
+})();
+
+const SERVER_DIRNAME = (() => {
+  try {
+    if (typeof __dirname === 'string' && __dirname) return __dirname;
+  } catch {}
+  return path.dirname(SERVER_FILENAME);
+})();
+
+function resolveProjectFile(relPath: string): string {
+  const fromDir = path.resolve(SERVER_DIRNAME, relPath);
+  if (fs.existsSync(fromDir)) return fromDir;
+  const fromCwd = path.resolve(process.cwd(), relPath);
+  if (fs.existsSync(fromCwd)) return fromCwd;
+  return fromDir;
+}
 
 // Strictly Two Equal Full-Admin Accounts Policy
 export type AdminAccountKey = 'admin_1' | 'admin_2';
@@ -491,7 +515,7 @@ export function getFirebaseProjectId(): string {
   const fromEnv = stripBidiAndTrim(process.env.FIREBASE_PROJECT_ID);
   if (fromEnv) return fromEnv;
   try {
-    const cfgPath = path.resolve(__dirname, 'firebase-applet-config.json');
+    const cfgPath = resolveProjectFile('firebase-applet-config.json');
     if (fs.existsSync(cfgPath)) {
       const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
       if (typeof parsed?.projectId === 'string' && parsed.projectId.trim()) {
@@ -1096,9 +1120,9 @@ export function createTopStoreApiApp(options?: {
     ? path.resolve(process.env.TOPSTORE_DATA_DIR)
     : process.env.VERCEL
     ? path.resolve('/tmp', 'topstore-data')
-    : path.resolve(__dirname, 'src/data/tables');
+    : resolveProjectFile('src/data/tables');
   const SYNC_FILE = path.resolve(DATA_DIR, 'server_synced_data.json');
-  const BACKUP_FILE = path.resolve(__dirname, 'src/data/user_backup.json');
+  const BACKUP_FILE = resolveProjectFile('src/data/user_backup.json');
   const DEVICES_FILE = path.resolve(DATA_DIR, 'connected_devices.json');
   const SAFETY_SNAPSHOTS_DIR = path.resolve(DATA_DIR, 'safety_snapshots');
 
@@ -1308,7 +1332,7 @@ export function createTopStoreApiApp(options?: {
     return filename;
   };
 
-  const BUNDLED_SYNC_FILE = path.resolve(__dirname, 'src/data/tables/server_synced_data.json');
+  const BUNDLED_SYNC_FILE = resolveProjectFile('src/data/tables/server_synced_data.json');
   // Helper to load current local mirror store (used only as offline mirror fallback, never overrides Firestore)
   let serverStore: any = null;
   try {
@@ -2421,8 +2445,9 @@ async function startServer() {
 
   // Vite middleware in dev or static files in production
   const isProd = process.env.NODE_ENV === 'production';
-  if (!isProd) {
-    const { createServer: createViteServer } = await import('vite');
+  if (!isProd && !process.env.VERCEL) {
+    const vitePkgName = 'vite';
+    const { createServer: createViteServer } = await import(/* @vite-ignore */ vitePkgName);
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
@@ -2435,9 +2460,10 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    app.use(express.static(path.resolve(__dirname, 'dist')));
+    const distDir = resolveProjectFile('dist');
+    app.use(express.static(distDir));
     app.get('*', (req, res) => {
-      res.sendFile(path.resolve(__dirname, 'dist/index.html'));
+      res.sendFile(path.resolve(distDir, 'index.html'));
     });
   }
 
@@ -2448,7 +2474,7 @@ async function startServer() {
 
 const isMainModule = (() => {
   try {
-    return Boolean(process.argv[1]) && path.resolve(process.argv[1]) === path.resolve(__filename);
+    return Boolean(process.argv[1]) && path.resolve(process.argv[1]) === path.resolve(SERVER_FILENAME);
   } catch {
     return false;
   }

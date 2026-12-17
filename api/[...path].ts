@@ -7,10 +7,11 @@ async function getApp(): Promise<Express> {
   if (!cachedApp) {
     let mod: any;
     try {
-      mod = await import('../server.ts');
+      mod = await import('../server');
     } catch (firstErr: any) {
-      if (firstErr?.code === 'ERR_MODULE_NOT_FOUND') {
-        mod = await import('../server');
+      const code = String(firstErr?.code || '');
+      if (code === 'ERR_MODULE_NOT_FOUND' || code === 'MODULE_NOT_FOUND') {
+        mod = await import('../server.ts');
       } else {
         throw firstErr;
       }
