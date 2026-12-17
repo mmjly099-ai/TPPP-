@@ -21,8 +21,10 @@ import {
   serverTimestamp,
   where,
   orderBy,
-  limit
+  limit,
+  startAfter
 } from 'firebase/firestore';
+import { executeTransientReadWithBackoff, BoundedQueryCache } from '../utils/firestoreResilience';
 import { auth, db, testFirestoreConnection, FirestoreConnectionCheckResult } from './config';
 import {
   handleFirestoreError,
@@ -243,6 +245,14 @@ export type CloudAuthIssue =
   | 'custom_token_failed'
   | 'firestore_permission_denied';
 
+const firestoreQueryCache = new BoundedQueryCache<any>(40);
+
+export interface CloudAuditQueryOptions {
+  pageLimit?: number;
+  startAfterCreatedAtIso?: string;
+  forceRefresh?: boolean;
+}
+
 interface FirebaseContextType {
   currentUser: User | null;
   firebaseAuthenticated: boolean;
@@ -298,8 +308,8 @@ interface FirebaseContextType {
     deltaSeq?: number;
   }) => Promise<CloudStoreLoadResult | null>;
   subscribeToCloudStore: (onRemoteManifest: (manifest: CloudManifestEvent) => void) => () => void;
-  getConnectedCloudDevices: () => Promise<DeviceSyncRecord[]>;
-  getRecentCloudAuditLogs: () => Promise<CloudAuditEntry[]>;
+  getConnectedCloudDevices: (options?: { forceRefresh?: boolean; pageLimit?: number }) => Promise<DeviceSyncRecord[]>;
+  getRecentCloudAuditLogs: (options?: CloudAuditQueryOptions) => Promise<CloudAuditEntry[]>;
   recordSyncConflictInCloud: (conflict: {
     id: string;
     table: string;
@@ -2100,7 +2110,14 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           const deltaId = `d_${baseCheckpointRev}_${seq}`;
           let snap;
           try {
-            snap = await getDocFromServer(doc(db, 'store_deltas', deltaId));
+            snap = await executeTransientReadWithBackoff(
+              () => getDocFromServer(doc(db, 'store_deltas', deltaId)),
+              {
+                maxRetries: 2,
+                baseDelayMs: 250,
+                shouldAbort: () => isLoggingOutRef.current || isQuotaCooldownActive('read')
+              }
+            );
           } catch (firstErr: any) {
             if (isPermissionDeniedError(firstErr) && (await tryRecoverCloudSession())) {
               snap = await getDocFromServer(doc(db, 'store_deltas', deltaId));
@@ -2154,7 +2171,14 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         const stateRef = doc(db, 'store_state', 'main_backup');
         let snap;
         try {
-          snap = await getDocFromServer(stateRef);
+          snap = await executeTransientReadWithBackoff(
+            () => getDocFromServer(stateRef),
+            {
+              maxRetries: 2,
+              baseDelayMs: 250,
+              shouldAbort: () => isLoggingOutRef.current || isQuotaCooldownActive('read')
+            }
+          );
         } catch (readErr: any) {
           if (isLoggingOutRef.current) return null;
           if (isQuotaExceededError(readErr)) {
@@ -2286,7 +2310,14 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               try {
                 let shardSnap;
                 try {
-                  shardSnap = await getDocFromServer(doc(db, 'store_shards', shardId));
+                  shardSnap = await executeTransientReadWithBackoff(
+                    () => getDocFromServer(doc(db, 'store_shards', shardId)),
+                    {
+                      maxRetries: 2,
+                      baseDelayMs: 250,
+                      shouldAbort: () => isLoggingOutRef.current || isQuotaCooldownActive('read')
+                    }
+                  );
                 } catch (firstErr: any) {
                   if (isLoggingOutRef.current) throw firstErr;
                   if (isPermissionDeniedError(firstErr) && (await tryRecoverCloudSession())) {
@@ -2580,83 +2611,132 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     [sessionAuthorized, isQuotaCooldownActive, activateQuotaCircuitBreaker]
   );
 
-  const getConnectedCloudDevices = useCallback(async (): Promise<DeviceSyncRecord[]> => {
-    const activeUser = auth.currentUser || currentUserRef.current;
-    if (!activeUser || !sessionAuthorized || isQuotaCooldownActive('read')) return [];
-    const colPath = 'connected_devices';
-    try {
-      const colRef = collection(db, colPath);
-      // Enforced bounded limit(20) to prevent unbounded collection scans
-      const q = query(colRef, where('userId', '==', activeUser.uid), limit(20));
-      const snap = await getDocs(q);
-      recordSuccessfulFirestoreRead(Math.max(1, snap.size), Math.max(1, snap.size) * 512, 'getConnectedCloudDevices');
-      const list: DeviceSyncRecord[] = [];
-      snap.forEach((d) => {
-        const v = d.data();
-        list.push({
-          deviceId: v.deviceId,
-          deviceName: v.deviceName,
-          deviceType: v.deviceType || 'desktop',
-          browser: v.browser || '',
-          os: v.os || '',
-          lastSyncAt: v.lastSyncIso || toIsoDate(v.updatedAt),
-          syncType: v.syncType || 'firebase_push',
-          syncStatus: v.syncStatus || 'success',
-          recordsCount: {
-            customers: Number(v.customersCount || 0),
-            orders: Number(v.ordersCount || 0),
-            expenses: Number(v.expensesCount || 0),
-            journalEntries: Number(v.journalEntriesCount || 0)
+  const getConnectedCloudDevices = useCallback(
+    async (options?: { forceRefresh?: boolean; pageLimit?: number }): Promise<DeviceSyncRecord[]> => {
+      const activeUser = auth.currentUser || currentUserRef.current;
+      if (!activeUser || !sessionAuthorized || isQuotaCooldownActive('read')) return [];
+      const boundedLimit = Math.min(50, Math.max(1, Number(options?.pageLimit || 20)));
+      const cacheKey = `devices:${activeUser.uid}:${boundedLimit}`;
+      const colPath = 'connected_devices';
+      try {
+        return await firestoreQueryCache.getOrFetch(
+          cacheKey,
+          async () => {
+            const colRef = collection(db, colPath);
+            const q = query(colRef, where('userId', '==', activeUser.uid), limit(boundedLimit));
+            const snap = await executeTransientReadWithBackoff(() => getDocs(q), {
+              maxRetries: 2,
+              baseDelayMs: 250,
+              shouldAbort: () => isLoggingOutRef.current || isQuotaCooldownActive('read')
+            });
+            recordSuccessfulFirestoreRead(
+              Math.max(1, snap.size),
+              Math.max(1, snap.size) * 512,
+              'getConnectedCloudDevices'
+            );
+            const list: DeviceSyncRecord[] = [];
+            snap.forEach((d) => {
+              const v = d.data();
+              list.push({
+                deviceId: v.deviceId,
+                deviceName: v.deviceName,
+                deviceType: v.deviceType || 'desktop',
+                browser: v.browser || '',
+                os: v.os || '',
+                lastSyncAt: v.lastSyncIso || toIsoDate(v.updatedAt),
+                syncType: v.syncType || 'firebase_push',
+                syncStatus: v.syncStatus || 'success',
+                recordsCount: {
+                  customers: Number(v.customersCount || 0),
+                  orders: Number(v.ordersCount || 0),
+                  expenses: Number(v.expensesCount || 0),
+                  journalEntries: Number(v.journalEntriesCount || 0)
+                },
+                latencyMs: typeof v.latencyMs === 'number' ? v.latencyMs : undefined
+              });
+            });
+            return list.sort(
+              (a, b) => new Date(b.lastSyncAt || 0).getTime() - new Date(a.lastSyncAt || 0).getTime()
+            );
           },
-          latencyMs: typeof v.latencyMs === 'number' ? v.latencyMs : undefined
-        });
-      });
-      return list.sort(
-        (a, b) => new Date(b.lastSyncAt || 0).getTime() - new Date(a.lastSyncAt || 0).getTime()
-      );
-    } catch (err) {
-      if (isQuotaExceededError(err)) {
-        activateQuotaCircuitBreaker(err, 'read');
+          { ttlMs: 45_000, forceRefresh: Boolean(options?.forceRefresh) }
+        );
+      } catch (err) {
+        if (isQuotaExceededError(err)) {
+          activateQuotaCircuitBreaker(err, 'read');
+          recordFailedFirestoreRead((err as any)?.message, 'getConnectedCloudDevices');
+          return [];
+        }
         recordFailedFirestoreRead((err as any)?.message, 'getConnectedCloudDevices');
         return [];
       }
-      recordFailedFirestoreRead((err as any)?.message, 'getConnectedCloudDevices');
-      return [];
-    }
-  }, [sessionAuthorized, isQuotaCooldownActive, activateQuotaCircuitBreaker]);
+    },
+    [sessionAuthorized, isQuotaCooldownActive, activateQuotaCircuitBreaker]
+  );
 
-  const getRecentCloudAuditLogs = useCallback(async (): Promise<CloudAuditEntry[]> => {
-    const activeUser = auth.currentUser || currentUserRef.current;
-    if (!activeUser || !sessionAuthorized || isQuotaCooldownActive('read')) return [];
-    const colPath = 'cloud_audit_logs';
-    try {
-      const colRef = collection(db, colPath);
-      const q = query(colRef, where('userId', '==', activeUser.uid), orderBy('createdAt', 'desc'), limit(20));
-      const snap = await getDocs(q);
-      recordSuccessfulFirestoreRead(Math.max(1, snap.size), Math.max(1, snap.size) * 512, 'getRecentCloudAuditLogs');
-      const logs: CloudAuditEntry[] = [];
-      snap.forEach((d) => {
-        const v = d.data();
-        logs.push({
-          id: v.id,
-          userId: v.userId,
-          action: v.action,
-          entityType: v.entityType,
-          details: v.details,
-          createdAtIso: toIsoDate(v.createdAt)
-        });
-      });
-      return logs;
-    } catch (err) {
-      if (isQuotaExceededError(err)) {
-        activateQuotaCircuitBreaker(err, 'read');
+  const getRecentCloudAuditLogs = useCallback(
+    async (options?: CloudAuditQueryOptions): Promise<CloudAuditEntry[]> => {
+      const activeUser = auth.currentUser || currentUserRef.current;
+      if (!activeUser || !sessionAuthorized || isQuotaCooldownActive('read')) return [];
+      const boundedLimit = Math.min(50, Math.max(1, Number(options?.pageLimit || 20)));
+      const cursorIso = options?.startAfterCreatedAtIso || '';
+      const cacheKey = `audit_logs:${activeUser.uid}:${boundedLimit}:${cursorIso}`;
+      const colPath = 'cloud_audit_logs';
+      try {
+        return await firestoreQueryCache.getOrFetch(
+          cacheKey,
+          async () => {
+            const colRef = collection(db, colPath);
+            const constraints: any[] = [
+              where('userId', '==', activeUser.uid),
+              orderBy('createdAt', 'desc')
+            ];
+            if (cursorIso) {
+              const parsedCursor = new Date(cursorIso);
+              if (!isNaN(parsedCursor.getTime())) {
+                constraints.push(startAfter(Timestamp.fromDate(parsedCursor)));
+              }
+            }
+            constraints.push(limit(boundedLimit));
+            const q = query(colRef, ...constraints);
+            const snap = await executeTransientReadWithBackoff(() => getDocs(q), {
+              maxRetries: 2,
+              baseDelayMs: 250,
+              shouldAbort: () => isLoggingOutRef.current || isQuotaCooldownActive('read')
+            });
+            recordSuccessfulFirestoreRead(
+              Math.max(1, snap.size),
+              Math.max(1, snap.size) * 512,
+              'getRecentCloudAuditLogs'
+            );
+            const logs: CloudAuditEntry[] = [];
+            snap.forEach((d) => {
+              const v = d.data();
+              logs.push({
+                id: v.id,
+                userId: v.userId,
+                action: v.action,
+                entityType: v.entityType,
+                details: v.details,
+                createdAtIso: toIsoDate(v.createdAt)
+              });
+            });
+            return logs;
+          },
+          { ttlMs: 45_000, forceRefresh: Boolean(options?.forceRefresh) }
+        );
+      } catch (err) {
+        if (isQuotaExceededError(err)) {
+          activateQuotaCircuitBreaker(err, 'read');
+          recordFailedFirestoreRead((err as any)?.message, 'getRecentCloudAuditLogs');
+          return [];
+        }
         recordFailedFirestoreRead((err as any)?.message, 'getRecentCloudAuditLogs');
         return [];
       }
-      recordFailedFirestoreRead((err as any)?.message, 'getRecentCloudAuditLogs');
-      return [];
-    }
-  }, [sessionAuthorized, isQuotaCooldownActive, activateQuotaCircuitBreaker]);
+    },
+    [sessionAuthorized, isQuotaCooldownActive, activateQuotaCircuitBreaker]
+  );
 
   const recordSyncConflictInCloud = useCallback(
     async (conflict: {

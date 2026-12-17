@@ -22,7 +22,10 @@ import {
   HardDrive,
   Lock,
   WifiOff,
-  GitCompare
+  GitCompare,
+  Server,
+  FileCheck2,
+  Scale
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 import { useFirebase, CloudAuditEntry } from '../firebase/FirebaseContext';
@@ -40,6 +43,12 @@ import {
   QUOTA_WARNING_THRESHOLD_RATIO
 } from '../utils/firestoreMetrics';
 import { getQueueSummary } from '../services/PendingSyncQueue';
+import { BackupDryRunReport } from '../services/DurableVault';
+import {
+  auditLedgerIntegrity,
+  isEntryActiveInLedger,
+  reconcileCustomerBalances
+} from '../services/AccountingEngine';
 import { FirestoreUsageMetrics, PendingOperationStatus } from '../types';
 
 export const FirebaseMonitorView: React.FC = () => {
@@ -64,6 +73,12 @@ export const FirebaseMonitorView: React.FC = () => {
     resolveSyncConflict,
     dataFreshnessState,
     lastConfirmedCloudSyncIso,
+    durableVaultStatus,
+    durableBackupHistory,
+    refreshDurableBackupHistory,
+    createManualDurableCheckpoint,
+    runIsolatedDryRunVerification,
+    safetyPreSnapshotInfo,
     showNotification
   } = useStore();
 
@@ -120,6 +135,10 @@ export const FirebaseMonitorView: React.FC = () => {
   const [confirmAction, setConfirmAction] = useState<'push' | 'pull' | null>(null);
   const [isRunningCloudOp, setIsRunningCloudOp] = useState(false);
   const [copiedProjectId, setCopiedProjectId] = useState(false);
+  const [serverHealth, setServerHealth] = useState<any | null>(null);
+  const [serverSnapshots, setServerSnapshots] = useState<Array<{ filename: string; sizeBytes: number; modifiedAt: string }>>([]);
+  const [dryRunReport, setDryRunReport] = useState<BackupDryRunReport | null>(null);
+  const [isRunningDryRun, setIsRunningDryRun] = useState(false);
 
   const checkHealth = useCallback(async () => {
     setHealth((prev) => ({ ...prev, checking: true }));
@@ -137,6 +156,18 @@ export const FirebaseMonitorView: React.FC = () => {
             .catch(() => null)
         : Promise.resolve(null);
 
+      const sysHealthPromise = headers.Authorization
+        ? fetch('/api/system/health', { headers })
+            .then((r) => (r.ok ? r.json() : null))
+            .catch(() => null)
+        : Promise.resolve(null);
+
+      const srvSnapshotsPromise = headers.Authorization
+        ? fetch('/api/backup/snapshots', { headers })
+            .then((r) => (r.ok ? r.json() : null))
+            .catch(() => null)
+        : Promise.resolve(null);
+
       const cloudDevicesPromise =
         currentUser && sessionAuthorized
           ? getConnectedCloudDevices().catch(() => [])
@@ -147,21 +178,30 @@ export const FirebaseMonitorView: React.FC = () => {
           ? getRecentCloudAuditLogs().catch(() => [])
           : Promise.resolve([]);
 
-      const [srvJson, fbDevs, fbLogs] = await Promise.all([
+      const [srvJson, sysJson, snapsJson, fbDevs, fbLogs] = await Promise.all([
         serverPromise,
+        sysHealthPromise,
+        srvSnapshotsPromise,
         cloudDevicesPromise,
-        logsPromise
+        logsPromise,
+        refreshDurableBackupHistory()
       ]);
 
       if (srvJson?.success && Array.isArray(srvJson.devices)) {
         setServerDevices(srvJson.devices);
+      }
+      if (sysJson?.success) {
+        setServerHealth(sysJson);
+      }
+      if (snapsJson?.success && Array.isArray(snapsJson.snapshots)) {
+        setServerSnapshots(snapsJson.snapshots);
       }
       setCloudDevices(fbDevs);
       setAuditLogs(fbLogs);
     } finally {
       setIsLoadingDevices(false);
     }
-  }, [currentUser, sessionAuthorized, getConnectedCloudDevices, getRecentCloudAuditLogs]);
+  }, [currentUser, sessionAuthorized, getConnectedCloudDevices, getRecentCloudAuditLogs, refreshDurableBackupHistory]);
 
   useEffect(() => {
     // Zero automatic background Firestore polling — only inspect once on mount if quota allows.
@@ -819,6 +859,280 @@ export const FirebaseMonitorView: React.FC = () => {
           </div>
         </div>
       </div>
+
+      {/* Hardening Suite: Server Mirror/Breakers + DurableVault/Backups + Live Accounting Integrity */}
+      {(() => {
+        const activeEntries = journalEntries.filter((e) => isEntryActiveInLedger(e, journalEntries));
+        const ledgerAudit = auditLedgerIntegrity(activeEntries);
+        const customerReport = reconcileCustomerBalances(
+          customers,
+          storeData?.tables?.orders || orders,
+          storeData?.tables?.payments || [],
+          journalEntries
+        );
+        const customerMismatchCount = customerReport.mismatchedCount;
+
+        const handleRunDryRun = async (backupId?: string) => {
+          setIsRunningDryRun(true);
+          try {
+            const report = await runIsolatedDryRunVerification(backupId);
+            setDryRunReport(report);
+            if (report?.ok) {
+              showNotification(
+                `نجح الاختبار المعزول (${report.tablesPresent}/${report.tablesExpected} جدول • الفرق المحاسبي = ${report.ledgerDiff})`,
+                'success'
+              );
+            } else {
+              showNotification('تنبيه: الاختبار المعزول كشف ملاحظات في النسخة المختبرة', 'warning');
+            }
+          } finally {
+            setIsRunningDryRun(false);
+          }
+        };
+
+        const durabilityLabel =
+          serverHealth?.durabilityMode === 'external_kv'
+            ? 'مخزن KV خارجي مستديم'
+            : serverHealth?.durabilityMode === 'external_http'
+            ? 'مخزن HTTP خارجي مستديم'
+            : serverHealth?.durabilityMode === 'ephemeral_tmp'
+            ? 'بيئة Vercel مؤقتة (/tmp بدون مخزن خارجي)'
+            : 'قرص الخادم المحلي (Persistent Disk)';
+
+        return (
+          <div className="space-y-4">
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+              {/* Server Health & Circuit Breakers */}
+              <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs space-y-3">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <Server className="w-4 h-4 text-indigo-600" />
+                    <h3 className="text-xs font-black text-slate-900">صحة الخادم ومرآة النسخ وقواطع الدائرة</h3>
+                  </div>
+                  <span
+                    className={`text-[10px] font-bold px-2 py-0.5 rounded border ${
+                      serverHealth?.isEphemeralHost
+                        ? 'bg-amber-50 text-amber-800 border-amber-200'
+                        : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                    }`}
+                  >
+                    {serverHealth?.status === 'healthy' ? 'الخادم سليم' : 'فحص نشط'}
+                  </span>
+                </div>
+
+                <div className="text-xs space-y-1.5 text-slate-700">
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-500">حالة تخزين المرآة:</span>
+                    <span className="font-bold text-[11px]">{durabilityLabel}</span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-500">قاطع Firestore:</span>
+                    <span className="font-mono font-bold text-[11px]">{cloudDbStatus}</span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-500">نقاط الأمان بالخادم:</span>
+                    <span className="font-mono font-bold">{serverHealth?.snapshotsCount ?? serverSnapshots.length}</span>
+                  </div>
+                </div>
+
+                {serverHealth?.breakers && (
+                  <div className="pt-2 border-t border-slate-100 grid grid-cols-3 gap-1.5 text-[10px] font-mono">
+                    {Object.values(serverHealth.breakers).map((b: any) => (
+                      <div
+                        key={b.name}
+                        className={`p-1.5 rounded-lg border text-center ${
+                          b.state === 'open'
+                            ? 'bg-rose-50 border-rose-200 text-rose-800'
+                            : 'bg-slate-50 border-slate-200 text-slate-700'
+                        }`}
+                      >
+                        <div className="truncate font-bold">{b.name}</div>
+                        <div>{b.state}</div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* IndexedDB Durable Vault & Rolling Backups */}
+              <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs space-y-3">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <FileCheck2 className="w-4 h-4 text-emerald-600" />
+                    <h3 className="text-xs font-black text-slate-900">الخزنة المحلية المستديمة (IndexedDB) والنسخ</h3>
+                  </div>
+                  <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
+                    {durableVaultStatus.backend}
+                  </span>
+                </div>
+
+                <div className="text-xs space-y-1 text-slate-700">
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-500">سجل النسخ التاريخية:</span>
+                    <span className="font-mono font-bold">{durableBackupHistory.length} / 15 نقطة</span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-500">حجم المرآة المحفوظة:</span>
+                    <span className="font-mono font-bold">
+                      {(durableVaultStatus.lastByteSize / 1024).toFixed(0)} KB ({durableVaultStatus.lastRecordsCount} سجل)
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-500">بصمة SHA-256 الأخيرة:</span>
+                    <span className="font-mono text-[10px] text-slate-600">
+                      {durableVaultStatus.lastSha256 ? durableVaultStatus.lastSha256.slice(0, 14) + '…' : '—'}
+                    </span>
+                  </div>
+                  {safetyPreSnapshotInfo && (
+                    <div className="text-[10px] text-slate-500 truncate">
+                      آخر نقطة أمان: {safetyPreSnapshotInfo.reason} ({formatTimeDifference(safetyPreSnapshotInfo.savedAt)})
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => void createManualDurableCheckpoint('manual_monitor_checkpoint')}
+                    className="flex-1 py-1.5 px-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold cursor-pointer"
+                  >
+                    حفظ نقطة تحقق SHA-256
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isRunningDryRun}
+                    onClick={() => void handleRunDryRun()}
+                    className="flex-1 py-1.5 px-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                  >
+                    {isRunningDryRun ? 'جارٍ الفحص...' : 'اختبار استعادة معزول'}
+                  </button>
+                </div>
+              </div>
+
+              {/* Live Double-Entry Accounting Integrity */}
+              <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs space-y-3">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <Scale className="w-4 h-4 text-amber-600" />
+                    <h3 className="text-xs font-black text-slate-900">سلامة القيد المزدوج اللحظية</h3>
+                  </div>
+                  <span
+                    className={`text-[10px] font-bold px-2 py-0.5 rounded border ${
+                      ledgerAudit.isBalanced && customerMismatchCount === 0
+                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                        : 'bg-rose-50 text-rose-700 border-rose-200'
+                    }`}
+                  >
+                    {ledgerAudit.isBalanced ? 'متوازن 100% ✓' : 'يوجد فرق!'}
+                  </span>
+                </div>
+
+                <div className="text-xs space-y-1.5 text-slate-700">
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-500">إجمالي المدين النشط:</span>
+                    <span className="font-mono font-bold text-slate-900">
+                      {ledgerAudit.totalDebit.toLocaleString()} ر.ي
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-500">إجمالي الدائن النشط:</span>
+                    <span className="font-mono font-bold text-slate-900">
+                      {ledgerAudit.totalCredit.toLocaleString()} ر.ي
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-500">الفرق / القيود المختلة:</span>
+                    <span className="font-mono font-bold text-emerald-700">
+                      {ledgerAudit.diff} / {ledgerAudit.unbalancedEntries.length}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-500">تطابق أرصدة العملاء:</span>
+                    <span className="font-mono font-bold">
+                      {customerReport.reconciledCount} / {customerReport.totalCustomers} عميل
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {dryRunReport && (
+              <div
+                className={`p-4 rounded-2xl border text-xs space-y-2 ${
+                  dryRunReport.ok
+                    ? 'bg-emerald-50/70 border-emerald-200 text-emerald-950'
+                    : 'bg-rose-50 border-rose-200 text-rose-950'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2 font-black">
+                  <span>
+                    نتيجة اختبار الاستعادة المعزول (Dry-Run Restore Audit — دون تعديل البيانات الحية)
+                  </span>
+                  <span className="font-mono text-[11px]">SHA256: {dryRunReport.sha256.slice(0, 16)}…</span>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] font-mono">
+                  <div>الجداول: {dryRunReport.tablesPresent}/{dryRunReport.tablesExpected}</div>
+                  <div>إجمالي السجلات: {dryRunReport.totalRecords}</div>
+                  <div>المدين=الدائن: {dryRunReport.totalDebit.toLocaleString()}</div>
+                  <div>معرفات مكررة: {dryRunReport.duplicateOrderIdsCount + dryRunReport.duplicatePaymentIdsCount}</div>
+                </div>
+                {dryRunReport.errors.length > 0 && (
+                  <div className="text-rose-700 font-bold">{dryRunReport.errors.join(' • ')}</div>
+                )}
+              </div>
+            )}
+
+            {durableBackupHistory.length > 0 && (
+              <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+                <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between text-xs font-black text-slate-900">
+                  <span>سجل النسخ الاحتياطية التاريخية المستديمة ({durableBackupHistory.length})</span>
+                  <span className="text-[11px] font-normal text-slate-500">محفوظة في IndexedDB مع بصمة SHA-256</span>
+                </div>
+                <div className="overflow-x-auto max-h-48 overflow-y-auto">
+                  <table className="w-full text-right text-xs">
+                    <thead className="bg-slate-50 text-slate-600 font-bold border-b border-slate-100">
+                      <tr>
+                        <th className="py-2 px-4">السبب</th>
+                        <th className="py-2 px-4">السجلات</th>
+                        <th className="py-2 px-4">بصمة SHA-256</th>
+                        <th className="py-2 px-4">التوازن</th>
+                        <th className="py-2 px-4">اختبار</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {durableBackupHistory.slice(0, 8).map((bk) => (
+                        <tr key={bk.id} className="hover:bg-slate-50/70">
+                          <td className="py-2 px-4">
+                            <span className="font-bold text-slate-800">{bk.reason}</span>
+                            <span className="block text-[10px] text-slate-400">{formatTimeDifference(bk.savedAt)}</span>
+                          </td>
+                          <td className="py-2 px-4 font-mono">{bk.recordsCount}</td>
+                          <td className="py-2 px-4 font-mono text-[10px] text-slate-500">{bk.sha256.slice(0, 14)}…</td>
+                          <td className="py-2 px-4">
+                            <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${bk.verifiedBalanced ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'}`}>
+                              {bk.verifiedBalanced ? 'سليم ✓' : 'خلل'}
+                            </span>
+                          </td>
+                          <td className="py-2 px-4">
+                            <button
+                              type="button"
+                              disabled={isRunningDryRun}
+                              onClick={() => void handleRunDryRun(bk.id)}
+                              className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 text-[10px] font-bold cursor-pointer"
+                            >
+                              فحص معزول
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {/* Phase 4 & 5: Full Firestore Consumption, Quota Alerts & Continuity Monitor */}
       {(() => {

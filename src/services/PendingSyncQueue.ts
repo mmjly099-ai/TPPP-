@@ -1,4 +1,5 @@
 import { PendingOperationStatus, PendingSyncOperation, StoreDeltaOp } from '../types';
+import { loadPendingQueueFromVault, savePendingQueueToVault } from './DurableVault';
 
 const QUEUE_KEY_PREFIX = 'topstore_pending_ops_queue_v2_';
 const SYNCED_HASHES_KEY_PREFIX = 'topstore_synced_op_hashes_v2_';
@@ -80,8 +81,10 @@ function persistPendingOperations(scopeKey: string, items: PendingSyncOperation[
       localStorage.setItem(`${QUEUE_KEY_PREFIX}${safeScope}`, JSON.stringify(next));
     }
   } catch {
-    // ignore storage write errors
+    // ignore storage write errors (IndexedDB DurableVault below continues persisting)
   }
+  const currentHashes = loadSyncedHashes(safeScope);
+  void savePendingQueueToVault(safeScope, next, currentHashes);
   queueListeners.forEach((cb) => {
     try {
       cb(safeScope, next);
@@ -123,6 +126,54 @@ function recordSyncedHashes(scopeKey: string, hashes: string[]): void {
       localStorage.setItem(`${SYNCED_HASHES_KEY_PREFIX}${safeScope}`, JSON.stringify(merged));
     }
   } catch {}
+  void savePendingQueueToVault(safeScope, loadPendingOperations(safeScope), merged);
+}
+
+/**
+ * Hydrates pending queue & synced-hashes from IndexedDB DurableVault when localStorage is empty/evicted.
+ */
+export async function hydratePendingQueueFromVault(scopeKey: string): Promise<PendingSyncOperation[]> {
+  const safeScope = sanitizeScope(scopeKey);
+  const localCurrent = loadPendingOperations(safeScope);
+  const vaultRecord = await loadPendingQueueFromVault(safeScope);
+  if (!vaultRecord) return localCurrent;
+
+  const existingIds = new Set(localCurrent.map((op) => op.opId));
+  const mergedOps = [...localCurrent];
+  let changed = false;
+
+  for (const op of vaultRecord.items || []) {
+    if (!op?.opId || existingIds.has(op.opId)) continue;
+    mergedOps.push(op);
+    existingIds.add(op.opId);
+    changed = true;
+  }
+
+  const localHashes = loadSyncedHashes(safeScope);
+  const mergedHashes = Array.from(new Set([...localHashes, ...(vaultRecord.syncedHashes || [])])).slice(-MAX_SYNCED_HASHES);
+  if (mergedHashes.length !== localHashes.length) {
+    memorySyncedHashes.set(safeScope, mergedHashes);
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(`${SYNCED_HASHES_KEY_PREFIX}${safeScope}`, JSON.stringify(mergedHashes));
+      }
+    } catch {}
+  }
+
+  if (changed) {
+    memoryQueues.set(safeScope, mergedOps);
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(`${QUEUE_KEY_PREFIX}${safeScope}`, JSON.stringify(mergedOps));
+      }
+    } catch {}
+    queueListeners.forEach((cb) => {
+      try {
+        cb(safeScope, mergedOps);
+      } catch {}
+    });
+  }
+  return mergedOps;
 }
 
 export function subscribePendingQueue(
@@ -351,6 +402,7 @@ export function clearPendingScopeQueue(scopeKey: string): void {
       localStorage.removeItem(`${SYNCED_HASHES_KEY_PREFIX}${safeScope}`);
     }
   } catch {}
+  void savePendingQueueToVault(safeScope, [], []);
   queueListeners.forEach((cb) => {
     try {
       cb(safeScope, []);

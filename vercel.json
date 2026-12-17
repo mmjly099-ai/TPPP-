@@ -1,6 +1,6 @@
 {
   "rewrites": [
-    { "source": "/api/(.*)", "destination": "/api/[...path]" },
+    { "source": "/api/(.*)", "destination": "/api/[...path]?__ts_path=$1" },
     { "source": "/((?!api/).*)", "destination": "/index.html" }
   ]
 }

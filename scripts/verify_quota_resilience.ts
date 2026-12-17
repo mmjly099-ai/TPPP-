@@ -161,7 +161,10 @@ function runAllQuotaResilienceTests() {
 
   // 4b. Zero-write session reuse & decoupled auth on DB quota/outage in FirebaseContext.tsx
   assert.equal(fbCtxSrc.includes("d?.sessionProof === firebaseProof"), false, 'Must not compare rotating proof to force session write on every login');
-  assert.ok(fbCtxSrc.includes('limit(20)'), 'getConnectedCloudDevices must limit reads to 20');
+  assert.ok(
+    fbCtxSrc.includes('limit(boundedLimit)') && fbCtxSrc.includes('pageLimit || 20') && fbCtxSrc.includes('Math.min(50'),
+    'getConnectedCloudDevices must bound reads (default 20, max 50)'
+  );
   assert.ok(fbCtxSrc.includes('includeMetadataChanges: false'), 'onSnapshot must disable metadata-change churn');
   assert.ok(
     fbCtxSrc.includes('lastManualQuotaProbeRef') && fbCtxSrc.includes('45_000'),

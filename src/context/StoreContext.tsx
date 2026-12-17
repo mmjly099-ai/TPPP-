@@ -73,8 +73,23 @@ import {
   retryFailedOperations,
   getQueueSummary,
   subscribePendingQueue,
+  hydratePendingQueueFromVault,
   deterministicStringHash
 } from '../services/PendingSyncQueue';
+import {
+  savePrimaryMirrorToVault,
+  loadPrimaryMirrorFromVault,
+  saveBackupHistoryEntry,
+  listDurableBackupHistory,
+  verifyBackupDryRun,
+  verifyDurableBackupById,
+  getDurableBackupHistoryEntry,
+  subscribeDurableVaultStatus,
+  getDurableVaultStatusSnapshot,
+  DurableVaultStatus,
+  DurableBackupHistoryMeta,
+  BackupDryRunReport
+} from '../services/DurableVault';
 import { INITIAL_DATA } from '../data/initialData';
 import { useFirebase } from '../firebase/FirebaseContext';
 import {
@@ -587,6 +602,12 @@ interface StoreContextType {
   importBackup: (jsonContent: string) => Promise<{ success: boolean; message: string }>;
   safetyPreSnapshotInfo: SafetyPreSnapshotInfo | null;
   restoreSafetyPreSnapshot: () => Promise<{ success: boolean; message: string }>;
+  durableVaultStatus: DurableVaultStatus;
+  durableBackupHistory: DurableBackupHistoryMeta[];
+  refreshDurableBackupHistory: () => Promise<DurableBackupHistoryMeta[]>;
+  createManualDurableCheckpoint: (reason?: string) => Promise<{ ok: boolean; meta?: DurableBackupHistoryMeta }>;
+  runIsolatedDryRunVerification: (backupId?: string) => Promise<BackupDryRunReport | null>;
+  restoreFromDurableHistoryId: (backupId: string) => Promise<{ success: boolean; message: string }>;
   exportBackupJson: () => string;
   downloadBackupFile: (customFilename?: string) => { filename: string; sizeKb: number; timestamp: string };
   setRawStoreData: (newData: TopStoreBackup) => Promise<{ success: boolean; message: string }>;
@@ -913,7 +934,24 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const activeScopeKeyRef = React.useRef<string>(activeScopeKey);
   activeScopeKeyRef.current = activeScopeKey;
 
+  const [durableVaultStatus, setDurableVaultStatus] = useState<DurableVaultStatus>(() =>
+    getDurableVaultStatusSnapshot()
+  );
+  const [durableBackupHistory, setDurableBackupHistory] = useState<DurableBackupHistoryMeta[]>([]);
+  const lastAutoBackupAtRef = React.useRef<number>(0);
+
+  const refreshDurableBackupHistory = React.useCallback(async (): Promise<DurableBackupHistoryMeta[]> => {
+    const list = await listDurableBackupHistory();
+    setDurableBackupHistory(list);
+    return list;
+  }, []);
+
   const writeSafeStoreToLocalStorage = React.useCallback((targetKey: string, snapshot: TopStoreBackup) => {
+    // Always mirror full uncompacted snapshot into IndexedDB DurableVault regardless of 5MB localStorage limits
+    if (targetKey === STORAGE_KEY && Number(snapshot?.cloudRevision || 0) > 0) {
+      void savePrimaryMirrorToVault(activeScopeKeyRef.current, snapshot);
+    }
+
     if (typeof window === 'undefined' || !window.localStorage) return;
     try {
       const raw = JSON.stringify(snapshot);
@@ -930,7 +968,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         };
         window.localStorage.setItem(targetKey, JSON.stringify(compact));
       } catch (innerErr) {
-        console.warn('Could not persist compacted data to localStorage:', innerErr);
+        console.warn('Could not persist compacted data to localStorage (IndexedDB DurableVault retains full copy):', innerErr);
       }
     }
   }, []);
@@ -952,6 +990,65 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     dataRef.current = data;
   }, [data]);
 
+  useEffect(() => {
+    const unsubVault = subscribeDurableVaultStatus(setDurableVaultStatus);
+    void refreshDurableBackupHistory();
+    return unsubVault;
+  }, [refreshDurableBackupHistory]);
+
+  // Hydrate full store + PendingSyncQueue from IndexedDB DurableVault if localStorage was wiped or evicted
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      await hydratePendingQueueFromVault(activeScopeKeyRef.current);
+      if (cancelled || Number(dataRef.current?.cloudRevision || 0) > 0) return;
+      const vaultMirror = await loadPrimaryMirrorFromVault(activeScopeKeyRef.current);
+      if (cancelled || !vaultMirror?.snapshot?.tables || Number(vaultMirror.cloudRevision || 0) <= 0) return;
+      if (Number(dataRef.current?.cloudRevision || 0) > 0) return;
+
+      skipCloudPushThisUpdateRef.current = true;
+      const hydrated = sanitizeAndReconcileJournalEntries({
+        ...vaultMirror.snapshot,
+        tables: {
+          ...INITIAL_DATA.tables,
+          ...vaultMirror.snapshot.tables,
+          chartAccounts:
+            Array.isArray(vaultMirror.snapshot.tables.chartAccounts) &&
+            vaultMirror.snapshot.tables.chartAccounts.length > 0
+              ? vaultMirror.snapshot.tables.chartAccounts
+              : DEFAULT_CHART_OF_ACCOUNTS,
+          fiscalPeriods:
+            Array.isArray(vaultMirror.snapshot.tables.fiscalPeriods) &&
+            vaultMirror.snapshot.tables.fiscalPeriods.length > 0
+              ? vaultMirror.snapshot.tables.fiscalPeriods
+              : DEFAULT_FISCAL_PERIODS,
+          fiscalYears:
+            Array.isArray(vaultMirror.snapshot.tables.fiscalYears) &&
+            vaultMirror.snapshot.tables.fiscalYears.length > 0
+              ? vaultMirror.snapshot.tables.fiscalYears
+              : DEFAULT_FISCAL_YEARS
+        }
+      });
+      setData(hydrated);
+      prevStampedSnapshotRef.current = hydrated;
+      setDataFreshnessState('local_cached_unconfirmed');
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeScopeKey]);
+
+  // Rolling automatic periodic checkpoint in DurableVault (every 10 mins when verified data exists)
+  useEffect(() => {
+    if (Number(data?.cloudRevision || 0) <= 0) return;
+    const now = Date.now();
+    if (now - lastAutoBackupAtRef.current < 10 * 60 * 1000) return;
+    lastAutoBackupAtRef.current = now;
+    void saveBackupHistoryEntry('auto_periodic', activeScopeKeyRef.current, data).then(() => {
+      void refreshDurableBackupHistory();
+    });
+  }, [data, refreshDurableBackupHistory]);
+
   // Subscribe to user-isolated PendingSyncQueue whenever scopeKey changes
   useEffect(() => {
     const unsub = subscribePendingQueue(activeScopeKey, (items) => {
@@ -962,6 +1059,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         localStorage.setItem('topstore_pending_sync_v1', String(summary.activePendingCount));
       } catch {}
     });
+    void hydratePendingQueueFromVault(activeScopeKey);
     return unsub;
   }, [activeScopeKey]);
 
@@ -10540,6 +10638,11 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
       setSafetyPreSnapshotInfo(info);
 
+      // Persist full snapshot & SHA-256 history into IndexedDB DurableVault
+      void saveBackupHistoryEntry(reason, activeScopeKeyRef.current, cloned).then(() => {
+        void refreshDurableBackupHistory();
+      });
+
       // Persist server-side safety snapshot using the verified server-issued action grant
       if (typeof fetch === 'function' && getAuthSession()?.token && actionGrant) {
         fetch('/api/backup/snapshot', {
@@ -10558,6 +10661,75 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       console.warn('Could not capture safety pre-snapshot:', e);
       return null;
     }
+  };
+
+  const createManualDurableCheckpoint = async (
+    reason = 'manual_checkpoint'
+  ): Promise<{ ok: boolean; meta?: DurableBackupHistoryMeta }> => {
+    try {
+      const meta = await saveBackupHistoryEntry(reason, activeScopeKeyRef.current, dataRef.current);
+      await refreshDurableBackupHistory();
+      showNotification(`تم حفظ نسخة تحقق SHA-256 (${meta.recordsCount} سجل)`, 'success');
+      return { ok: true, meta };
+    } catch {
+      return { ok: false };
+    }
+  };
+
+  const runIsolatedDryRunVerification = async (
+    backupId?: string
+  ): Promise<BackupDryRunReport | null> => {
+    try {
+      if (backupId) {
+        return await verifyDurableBackupById(backupId);
+      }
+      return await verifyBackupDryRun(dataRef.current);
+    } catch {
+      return null;
+    }
+  };
+
+  const restoreFromDurableHistoryId = async (
+    backupId: string
+  ): Promise<{ success: boolean; message: string }> => {
+    if (!checkStorePermission('backup.restore', 'استعادة من سجل النسخ الدائم')) {
+      return { success: false, message: getPermissionDeniedMessage('استعادة من سجل النسخ الدائم') };
+    }
+    const entry = await getDurableBackupHistoryEntry(backupId);
+    if (!entry) {
+      return { success: false, message: 'النسخة المطلوبة غير موجودة في الخزنة المحلية.' };
+    }
+    const dryRun = await verifyBackupDryRun(entry.snapshot, entry.sha256);
+    if (!dryRun.ok) {
+      return {
+        success: false,
+        message: dryRun.errors[0] || 'فشل فحص سلامة النسخة وتطابق SHA-256 قبل الاستعادة.'
+      };
+    }
+    const serverAuth = await authorizeSensitiveActionOnServer('restore_backup');
+    if (!serverAuth.ok || !serverAuth.grantToken) {
+      return { success: false, message: serverAuth.message || 'رفض الخادم استعادة النسخة.' };
+    }
+    captureSafetyPreSnapshot('pre_durable_restore', dataRef.current, serverAuth.grantToken);
+    const nextRev = Math.max(Date.now(), Number(data.cloudRevision || 0) + 1, Number(entry.snapshot.cloudRevision || 0));
+    const restoreLog = createAuditEntry({
+      action: 'RESTORE_DURABLE_CHECKPOINT',
+      entityType: 'system',
+      description: `استعادة نسخة موثقة SHA-256 (${entry.reason}) — ${entry.recordsCount} سجل`
+    });
+    const restoredState: TopStoreBackup = {
+      ...entry.snapshot,
+      cloudRevision: nextRev,
+      tables: {
+        ...entry.snapshot.tables,
+        auditLogs: [restoreLog, ...(entry.snapshot.tables.auditLogs || [])]
+      }
+    };
+    setData(restoredState);
+    writeSafeStoreToLocalStorage(STORAGE_KEY, restoredState);
+    persistLocalMirror(restoredState, nextRev, { forceMirror: true, actionGrant: serverAuth.grantToken });
+    showNotification('تمت الاستعادة من النسخة الموثقة بنجاح.', 'success');
+    return { success: true, message: 'تمت الاستعادة من النسخة الموثقة بعد التحقق الكامل من SHA-256.' };
   };
 
   const restoreSafetyPreSnapshot = async (): Promise<{ success: boolean; message: string }> => {
@@ -11042,6 +11214,12 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         importBackup,
         safetyPreSnapshotInfo,
         restoreSafetyPreSnapshot,
+        durableVaultStatus,
+        durableBackupHistory,
+        refreshDurableBackupHistory,
+        createManualDurableCheckpoint,
+        runIsolatedDryRunVerification,
+        restoreFromDurableHistoryId,
         exportBackupJson,
         downloadBackupFile,
         setRawStoreData: setRawStoreDataGuarded,

@@ -83,12 +83,19 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) 
     }
   }, [cloudAuthIssue, step]);
 
+  const [policyError, setPolicyError] = useState<string | null>(null);
+
   useEffect(() => {
     let active = true;
     fetch('/api/auth/policy')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((json) => {
-        if (active && json && typeof json.maxAccounts === 'number') {
+      .then(async (r) => {
+        const json = await r.json().catch(() => null);
+        return { ok: r.ok, status: r.status, json };
+      })
+      .then(({ ok, status, json }) => {
+        if (!active) return;
+        if (ok && json && typeof json.maxAccounts === 'number') {
+          setPolicyError(null);
           setPolicyStatus({
             maxAccounts: json.maxAccounts,
             selfRegistrationEnabled: Boolean(json.selfRegistrationEnabled),
@@ -98,10 +105,18 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) 
             missingSlots: Array.isArray(json.missingSlots) ? json.missingSlots : [],
             cloudAuthMethod: typeof json.cloudAuthMethod === 'string' ? json.cloudAuthMethod : undefined
           });
+        } else {
+          setPolicyError(
+            json?.message
+              ? String(json.message)
+              : `تعذر استجابة واجهة التحقق الخادمي (/api/auth/policy • HTTP ${status}).`
+          );
         }
       })
       .catch(() => {
-        // Policy fetch is advisory only; login itself always enforces server verification
+        if (active) {
+          setPolicyError('تعذر الاتصال بخادم التحقق الخلفي (/api). يرجى التحقق من تشغيل الخادم.');
+        }
       });
     return () => {
       active = false;
@@ -147,7 +162,7 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) 
 
     try {
       const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-      const timeoutId = controller ? setTimeout(() => controller.abort(), 5000) : null;
+      const timeoutId = controller ? setTimeout(() => controller.abort(), 15_000) : null;
       let res: Response;
       try {
         res = await fetch('/api/auth/login', {
@@ -163,8 +178,7 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) 
         if (timeoutId) clearTimeout(timeoutId);
       }
 
-      const contentType = res.headers.get('content-type') || '';
-      const json = contentType.includes('application/json') ? await res.json().catch(() => null) : null;
+      const json = await res.json().catch(() => null);
 
       if (
         res.ok &&
@@ -188,9 +202,12 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) 
         expiresAtMs = Number(json.expiresAtMs || expiresAtMs);
       } else {
         setIsSubmitting(false);
+        const serverMsg = json?.message || json?.error;
         setErrorMsg(
-          json?.message
-            ? String(json.message)
+          serverMsg
+            ? String(serverMsg)
+            : !res.ok
+            ? `تعذر الوصول إلى واجهة التحقق على الخادم (HTTP ${res.status}). يرجى التأكد من تفعيل مسارات /api وإعدادات البيئة.`
             : 'تعذر التحقق من بيانات الحساب عبر الخادم. تأكد من المعرّف وكلمة المرور.'
         );
         return;
@@ -354,6 +371,16 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) 
                     ? 'يوجد تعارض في معرّفات أو عناوين البريد الخاصة بالحسابين الإداريين في متغيرات البيئة.'
                     : 'يجب ضبط متغيرات البيئة الخاصة بالحسابين الإداريين (Admin 1 و Admin 2) قبل تفعيل الدخول.'}
                 </span>
+              </div>
+            </div>
+          )}
+
+          {!policyStatus && policyError && (
+            <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl flex items-start gap-2 text-xs text-rose-800">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600" />
+              <div className="leading-relaxed">
+                <span className="font-bold block">تعذر الاتصال بخادم التحقق الخلفي</span>
+                <span className="text-[11px] text-rose-700">{policyError}</span>
               </div>
             </div>
           )}

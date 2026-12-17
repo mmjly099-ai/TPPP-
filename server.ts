@@ -23,6 +23,123 @@ const SIGNING_SECRET =
 const revokedTokens = new Set<string>();
 const loginRateLimiter = new Map<string, { count: number; resetAt: number }>();
 
+export type BreakerState = 'closed' | 'open' | 'half_open';
+
+export class ServerCircuitBreaker {
+  private failures = 0;
+  private state: BreakerState = 'closed';
+  private openedUntil = 0;
+  private lastError: string | null = null;
+  private lastFailureAt: string | null = null;
+
+  constructor(
+    public readonly name: string,
+    private readonly failureThreshold = 3,
+    private readonly cooldownMs = 30_000
+  ) {}
+
+  canExecute(): boolean {
+    if (this.state === 'open') {
+      if (Date.now() >= this.openedUntil) {
+        this.state = 'half_open';
+        return true;
+      }
+      return false;
+    }
+    return true;
+  }
+
+  recordSuccess(): void {
+    this.failures = 0;
+    this.state = 'closed';
+    this.openedUntil = 0;
+    this.lastError = null;
+  }
+
+  recordFailure(errMsg: string): void {
+    this.failures += 1;
+    this.lastError = String(errMsg || 'Unknown error').slice(0, 200);
+    this.lastFailureAt = new Date().toISOString();
+    if (this.failures >= this.failureThreshold || this.state === 'half_open') {
+      this.state = 'open';
+      this.openedUntil = Date.now() + this.cooldownMs;
+    }
+  }
+
+  getStatus() {
+    this.canExecute(); // transitions open -> half_open cleanly on read if cooldown elapsed
+    return {
+      name: this.name,
+      state: this.state,
+      failures: this.failures,
+      cooldownRemainingMs: this.state === 'open' ? Math.max(0, this.openedUntil - Date.now()) : 0,
+      lastError: this.lastError,
+      lastFailureAt: this.lastFailureAt
+    };
+  }
+}
+
+export interface DurableMirrorConfig {
+  mode: 'external_kv' | 'external_http';
+  url: string;
+  token: string;
+  keyName: string;
+  allowInsecureLocalForTests?: boolean;
+}
+
+function isPrivateOrMetadataHost(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    h === 'localhost' ||
+    h === '127.0.0.1' ||
+    h === '::1' ||
+    h === '0.0.0.0' ||
+    h === '169.254.169.254' ||
+    h.endsWith('.internal') ||
+    h.endsWith('.local')
+  ) {
+    return true;
+  }
+  const ipv4Parts = h.split('.').map((p) => Number(p));
+  if (ipv4Parts.length === 4 && ipv4Parts.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) {
+    const [a, b] = ipv4Parts;
+    if (a === 10) return true;
+    if (a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+  }
+  return false;
+}
+
+function validateExternalMirrorUrl(rawUrl: string, allowLocalhostForTests = false): URL | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol === 'https:') {
+      if (!allowLocalhostForTests && isPrivateOrMetadataHost(parsed.hostname)) {
+        return null;
+      }
+      return parsed;
+    }
+    if (allowLocalhostForTests && parsed.protocol === 'http:' && (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost')) {
+      return parsed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function computeMirrorPayloadSha256(storeObj: any): string {
+  const canonical = JSON.stringify({
+    format: storeObj?.format || 'top-store-backup',
+    version: storeObj?.version || 4,
+    cloudRevision: Number(storeObj?.cloudRevision || 0),
+    tables: storeObj?.tables || {}
+  });
+  return crypto.createHash('sha256').update(canonical, 'utf8').digest('hex');
+}
+
 export interface ConfiguredAdminSlot {
   accountKey: AdminAccountKey;
   identifier: string;
@@ -160,8 +277,12 @@ export function resolveConfiguredAdminAccounts(): {
     slots.length === 2 &&
     Boolean(slots[0].normalizedEmail && slots[1].normalizedEmail) &&
     slots[0].normalizedEmail === slots[1].normalizedEmail;
+  const crossMatch =
+    slots.length === 2 &&
+    ((Boolean(slots[0].normalizedEmail) && slots[0].normalizedEmail === slots[1].normalizedIdentifier) ||
+      (Boolean(slots[1].normalizedEmail) && slots[1].normalizedEmail === slots[0].normalizedIdentifier));
 
-  return { slots, duplicateIdentifier: duplicateId || duplicateEmail, missingSlots };
+  return { slots, duplicateIdentifier: duplicateId || duplicateEmail || crossMatch, missingSlots };
 }
 
 export type CloudAuthMode = 'firebase_client_auth' | 'custom_token';
@@ -192,10 +313,10 @@ export function verifyAdminAccountCredentials(
   }
 
   for (const slot of slots) {
-    if (
-      constantTimeStringMatch(normalizedInputId, slot.normalizedIdentifier) &&
-      verifyPasswordAgainstConfiguredSlot(rawPassword, slot)
-    ) {
+    const idMatches =
+      constantTimeStringMatch(normalizedInputId, slot.normalizedIdentifier) ||
+      Boolean(slot.normalizedEmail && constantTimeStringMatch(normalizedInputId, slot.normalizedEmail));
+    if (idMatches && verifyPasswordAgainstConfiguredSlot(rawPassword, slot)) {
       return {
         ok: true,
         accountKey: slot.accountKey,
@@ -803,7 +924,14 @@ export function requireServerRole(allowedRoles: readonly ServerAuthRole[]) {
   };
 }
 
-export function auditActiveLedgerPayload(tables: any): { ok: boolean; error?: string } {
+export function auditActiveLedgerPayload(tables: any): {
+  ok: boolean;
+  error?: string;
+  totalDebit?: number;
+  totalCredit?: number;
+  activeEntriesCount?: number;
+  totalEntriesCount?: number;
+} {
   if (!tables || typeof tables !== 'object' || Array.isArray(tables)) {
     return { ok: false, error: 'بنية الجداول غير صالحة.' };
   }
@@ -824,6 +952,7 @@ export function auditActiveLedgerPayload(tables: any): { ok: boolean; error?: st
 
   let totalDebit = 0;
   let totalCredit = 0;
+  let activeEntriesCount = 0;
 
   for (const je of allEntries) {
     if (!je || typeof je !== 'object') {
@@ -852,15 +981,29 @@ export function auditActiveLedgerPayload(tables: any): { ok: boolean; error?: st
     if (Math.abs(d - c) > 0.01) {
       return { ok: false, error: `قيد غير متوازن #${je.entryNumber || je.id} (مدين=${d} دائن=${c})` };
     }
+    activeEntriesCount += 1;
     totalDebit += d;
     totalCredit += c;
   }
 
   if (Math.abs(totalDebit - totalCredit) > 0.01) {
-    return { ok: false, error: `عدم توازن دفتر الأستاذ العام (المدين=${totalDebit} والدائن=${totalCredit}).` };
+    return {
+      ok: false,
+      error: `عدم توازن دفتر الأستاذ العام (المدين=${totalDebit} والدائن=${totalCredit}).`,
+      totalDebit,
+      totalCredit,
+      activeEntriesCount,
+      totalEntriesCount: allEntries.length
+    };
   }
 
-  return { ok: true };
+  return {
+    ok: true,
+    totalDebit: Math.round(totalDebit * 100) / 100,
+    totalCredit: Math.round(totalCredit * 100) / 100,
+    activeEntriesCount,
+    totalEntriesCount: allEntries.length
+  };
 }
 
 const SENSITIVE_ACTION_ROLES: Record<string, readonly ServerAuthRole[]> = {
@@ -877,10 +1020,70 @@ const SENSITIVE_ACTION_ROLES: Record<string, readonly ServerAuthRole[]> = {
 
 export function createTopStoreApiApp(options?: {
   dataDir?: string;
+  rateLimitMaxPerMinute?: number;
+  requestTimeoutMs?: number;
+  durableMirrorOverride?: DurableMirrorConfig | null;
   firebaseIdTokenVerifier?: (idToken: string) => Promise<VerifiedFirebaseIdTokenPayload>;
 }) {
   const app = express();
   app.set('trust proxy', 1);
+
+  const serverBootTimeMs = Date.now();
+  const apiRateLimiter = new Map<string, { count: number; resetAt: number }>();
+  const RATE_LIMIT_MAX = Math.max(5, options?.rateLimitMaxPerMinute ?? 120);
+  const REQUEST_TIMEOUT_MS = Math.max(200, options?.requestTimeoutMs ?? 25_000);
+
+  const breakers = {
+    externalMirror: new ServerCircuitBreaker('external_mirror', 3, 30_000),
+    geminiAssistant: new ServerCircuitBreaker('gemini_assistant', 3, 30_000),
+    firebaseIdentity: new ServerCircuitBreaker('firebase_identity', 3, 30_000)
+  };
+
+  // Unified API rate limiting & request timeout guard (skips SSE long-lived /api/sync/stream)
+  app.use('/api', (req, res, next) => {
+    if (req.path === '/sync/stream') {
+      return next();
+    }
+
+    const clientIp = String(req.ip || req.socket?.remoteAddress || 'unknown');
+    const now = Date.now();
+    if (apiRateLimiter.size > 5000) {
+      for (const [k, v] of apiRateLimiter.entries()) {
+        if (v.resetAt <= now) apiRateLimiter.delete(k);
+      }
+    }
+    const bucket = apiRateLimiter.get(clientIp);
+    if (bucket && bucket.resetAt > now) {
+      if (bucket.count >= RATE_LIMIT_MAX) {
+        return res.status(429).json({
+          success: false,
+          errorCode: 'API_RATE_LIMIT_EXCEEDED',
+          message: 'تم تجاوز الحد المسموح للطلبات المتكررة. يرجى الانتظار دقيقة واحدة.'
+        });
+      }
+      bucket.count += 1;
+    } else {
+      apiRateLimiter.set(clientIp, { count: 1, resetAt: now + 60_000 });
+    }
+
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      if (!res.headersSent) {
+        timedOut = true;
+        res.status(504).json({
+          success: false,
+          errorCode: 'REQUEST_TIMEOUT',
+          message: 'انتهت مهلة معالجة الطلب على الخادم. يرجى المحاولة مرة أخرى.'
+        });
+      }
+    }, REQUEST_TIMEOUT_MS);
+    timer.unref?.();
+
+    res.on('finish', () => clearTimeout(timer));
+    res.on('close', () => clearTimeout(timer));
+    (req as any).isTimedOut = () => timedOut;
+    next();
+  });
 
   app.use(express.json({ limit: '50mb' }));
 
@@ -906,6 +1109,158 @@ export function createTopStoreApiApp(options?: {
     }
   }
 
+  const resolveExternalMirrorConfig = (): DurableMirrorConfig | null => {
+    if (options?.durableMirrorOverride !== undefined) {
+      return options.durableMirrorOverride;
+    }
+    const kvUrl = stripBidiAndTrim(process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL);
+    const kvToken = stripBidiAndTrim(process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN);
+    if (kvUrl && kvToken && validateExternalMirrorUrl(kvUrl)) {
+      return {
+        mode: 'external_kv',
+        url: kvUrl.replace(/\/+$/, ''),
+        token: kvToken,
+        keyName: 'topstore:mirror:main_v1'
+      };
+    }
+    const httpUrl = stripBidiAndTrim(process.env.TOPSTORE_DURABLE_MIRROR_URL);
+    const httpToken = stripBidiAndTrim(process.env.TOPSTORE_DURABLE_MIRROR_TOKEN);
+    if (httpUrl && httpToken && validateExternalMirrorUrl(httpUrl)) {
+      return {
+        mode: 'external_http',
+        url: httpUrl.replace(/\/+$/, ''),
+        token: httpToken,
+        keyName: 'topstore_mirror_main_v1'
+      };
+    }
+    return null;
+  };
+
+  let lastExternalSyncOk: boolean | null = null;
+  let lastExternalSyncAtIso: string | null = null;
+  let lastAutoDiskSnapshotAtMs = 0;
+
+  const saveMirrorExternally = async (storeObj: any): Promise<boolean> => {
+    const cfg = resolveExternalMirrorConfig();
+    if (!cfg) return false;
+    const validUrl = validateExternalMirrorUrl(cfg.url, cfg.allowInsecureLocalForTests);
+    if (!validUrl || !breakers.externalMirror.canExecute()) {
+      return false;
+    }
+
+    const envelope = {
+      sha256: computeMirrorPayloadSha256(storeObj),
+      savedAtIso: new Date().toISOString(),
+      cloudRevision: Number(storeObj?.cloudRevision || 0),
+      data: storeObj
+    };
+    const serializedEnvelope = JSON.stringify(envelope);
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 5000);
+        try {
+          const endpoint =
+            cfg.mode === 'external_kv'
+              ? `${validUrl.toString().replace(/\/+$/, '')}/set/${encodeURIComponent(cfg.keyName)}`
+              : validUrl.toString();
+          const resp = await fetch(endpoint, {
+            method: cfg.mode === 'external_kv' ? 'POST' : 'PUT',
+            headers: {
+              Authorization: `Bearer ${cfg.token}`,
+              'Content-Type': 'application/json'
+            },
+            body: cfg.mode === 'external_kv' ? JSON.stringify({ value: serializedEnvelope }) : serializedEnvelope,
+            signal: controller.signal
+          });
+          if (!resp.ok) {
+            throw new Error(`HTTP ${resp.status}`);
+          }
+          breakers.externalMirror.recordSuccess();
+          lastExternalSyncOk = true;
+          lastExternalSyncAtIso = envelope.savedAtIso;
+          return true;
+        } finally {
+          clearTimeout(timeout);
+        }
+      } catch (err: any) {
+        if (attempt === 1) {
+          breakers.externalMirror.recordFailure(err?.message || 'External mirror write failed');
+          lastExternalSyncOk = false;
+          return false;
+        }
+        await new Promise((r) => setTimeout(r, 200));
+      }
+    }
+    return false;
+  };
+
+  const loadMirrorExternally = async (): Promise<{
+    data: any;
+    sha256: string;
+    savedAtIso: string;
+  } | null> => {
+    const cfg = resolveExternalMirrorConfig();
+    if (!cfg) return null;
+    const validUrl = validateExternalMirrorUrl(cfg.url, cfg.allowInsecureLocalForTests);
+    if (!validUrl || !breakers.externalMirror.canExecute()) {
+      return null;
+    }
+
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 5000);
+      try {
+        const endpoint =
+          cfg.mode === 'external_kv'
+            ? `${validUrl.toString().replace(/\/+$/, '')}/get/${encodeURIComponent(cfg.keyName)}`
+            : validUrl.toString();
+        const resp = await fetch(endpoint, {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${cfg.token}` },
+          signal: controller.signal
+        });
+        if (!resp.ok) {
+          if (resp.status === 404) {
+            breakers.externalMirror.recordSuccess();
+            return null;
+          }
+          throw new Error(`HTTP ${resp.status}`);
+        }
+        const rawJson: any = await resp.json();
+        const envelopeStr = cfg.mode === 'external_kv' ? rawJson?.result : null;
+        const envelope =
+          typeof envelopeStr === 'string'
+            ? JSON.parse(envelopeStr)
+            : rawJson?.data
+            ? rawJson
+            : null;
+        if (!envelope?.data?.tables) {
+          return null;
+        }
+        const expectedHash = computeMirrorPayloadSha256(envelope.data);
+        if (envelope.sha256 && envelope.sha256 !== expectedHash) {
+          throw new Error('External mirror SHA-256 mismatch');
+        }
+        breakers.externalMirror.recordSuccess();
+        lastExternalSyncOk = true;
+        lastExternalSyncAtIso = envelope.savedAtIso || new Date().toISOString();
+        return {
+          data: envelope.data,
+          sha256: expectedHash,
+          savedAtIso: lastExternalSyncAtIso
+        };
+      } finally {
+        clearTimeout(timeout);
+      }
+    } catch (err: any) {
+      breakers.externalMirror.recordFailure(err?.message || 'External mirror read failed');
+      lastExternalSyncOk = false;
+      return null;
+    }
+  };
+
   const saveSafetySnapshotToDisk = (snapshotObj: any, reason: string) => {
     const safeReason =
       String(reason || 'manual')
@@ -917,10 +1272,13 @@ export function createTopStoreApiApp(options?: {
     if (!resolvedPath.startsWith(SAFETY_SNAPSHOTS_DIR + path.sep)) {
       throw new Error('مسار غير صالح لحفظ النسخة الاحتياطية');
     }
+    const sha256 = computeMirrorPayloadSha256(snapshotObj);
     const payload = JSON.stringify(
       {
         savedAt: new Date().toISOString(),
         reason: safeReason,
+        sha256,
+        cloudRevision: Number(snapshotObj?.cloudRevision || 0),
         snapshot: snapshotObj
       },
       null,
@@ -1417,16 +1775,42 @@ export function createTopStoreApiApp(options?: {
   });
 
   // Pull local mirror data (authenticated, strictly secondary offline mirror to Cloud Firestore)
-  app.get('/api/sync/pull', requireServerAuth, requireServerRole(['owner']), (req, res) => {
+  app.get('/api/sync/pull', requireServerAuth, requireServerRole(['owner']), async (req, res) => {
     try {
       const authSession = (req as any).authSession as VerifiedSessionInfo;
       let syncFileStat: fs.Stats | null = null;
+      let localCandidate: any = serverStore;
       if (fs.existsSync(SYNC_FILE)) {
-        serverStore = JSON.parse(fs.readFileSync(SYNC_FILE, 'utf-8'));
+        localCandidate = JSON.parse(fs.readFileSync(SYNC_FILE, 'utf-8'));
         syncFileStat = fs.statSync(SYNC_FILE);
       } else if (fs.existsSync(BUNDLED_SYNC_FILE)) {
-        serverStore = JSON.parse(fs.readFileSync(BUNDLED_SYNC_FILE, 'utf-8'));
+        localCandidate = JSON.parse(fs.readFileSync(BUNDLED_SYNC_FILE, 'utf-8'));
         syncFileStat = fs.statSync(BUNDLED_SYNC_FILE);
+      }
+
+      const externalCfg = resolveExternalMirrorConfig();
+      const externalMirror = externalCfg ? await loadMirrorExternally() : null;
+      const localRev = Number(localCandidate?.cloudRevision || 0);
+      const extRev = Number(externalMirror?.data?.cloudRevision || 0);
+
+      let chosenUpdatedIso = syncFileStat ? syncFileStat.mtime.toISOString() : null;
+      let chosenAgeHours: number | null = syncFileStat
+        ? Number(((Date.now() - syncFileStat.mtimeMs) / (1000 * 60 * 60)).toFixed(2))
+        : null;
+
+      if (externalMirror?.data && extRev >= localRev && extRev > 0) {
+        serverStore = externalMirror.data;
+        serverRevision = Math.max(serverRevision, extRev);
+        chosenUpdatedIso = externalMirror.savedAtIso || chosenUpdatedIso;
+        const extMs = chosenUpdatedIso ? new Date(chosenUpdatedIso).getTime() : NaN;
+        if (!isNaN(extMs)) {
+          chosenAgeHours = Number(((Date.now() - extMs) / (1000 * 60 * 60)).toFixed(2));
+        }
+        try {
+          fs.writeFileSync(SYNC_FILE, JSON.stringify(serverStore, null, 2), 'utf-8');
+        } catch {}
+      } else if (localCandidate) {
+        serverStore = localCandidate;
       }
 
       const deviceId = typeof req.query.deviceId === 'string' ? req.query.deviceId.slice(0, 128) : '';
@@ -1452,16 +1836,17 @@ export function createTopStoreApiApp(options?: {
         (sum, [, arr]) => sum + (Array.isArray(arr) ? arr.length : 0),
         0
       );
-      const updatedAtIso = syncFileStat ? syncFileStat.mtime.toISOString() : null;
-      const ageHours = syncFileStat
-        ? Number(((Date.now() - syncFileStat.mtimeMs) / (1000 * 60 * 60)).toFixed(2))
-        : null;
-      const isEphemeralHost = Boolean(process.env.VERCEL);
-      const isPotentiallyStale = isEphemeralHost || ageHours === null || ageHours > 6;
-      const staleWarningAr = isEphemeralHost
-        ? 'تنبيه مهم: الخادم يعمل في بيئة سحابية مؤقتة (Vercel) — نسخة مرآة الخادم قد لا تحتوي على آخر تعديلات Firestore بعد آخر نشر.'
-        : ageHours !== null && ageHours > 6
-        ? `تنبيه مرآة الخادم: آخر تحديث لمرآة الخادم كان منذ ${ageHours} ساعة وقد تكون أقدم من Cloud Firestore.`
+      const isVercelWithoutExternal = Boolean(process.env.VERCEL && !externalCfg);
+      const durabilityMode = externalCfg
+        ? externalCfg.mode
+        : process.env.VERCEL
+        ? 'ephemeral_tmp'
+        : 'persistent_disk';
+      const isPotentiallyStale = isVercelWithoutExternal || chosenAgeHours === null || chosenAgeHours > 6;
+      const staleWarningAr = isVercelWithoutExternal
+        ? 'تنبيه مهم: الخادم يعمل في بيئة سحابية مؤقتة (Vercel) دون ربط مخزن مرآة خارجي — قد تفقد التعديلات المحلية بعد إعادة تشغيل الخادم.'
+        : chosenAgeHours !== null && chosenAgeHours > 6
+        ? `تنبيه مرآة الخادم: آخر تحديث لمرآة الخادم كان منذ ${chosenAgeHours} ساعة وقد تكون أقدم من Cloud Firestore.`
         : null;
 
       res.json({
@@ -1473,15 +1858,23 @@ export function createTopStoreApiApp(options?: {
           isComplete: tableCount >= 37,
           tableCount,
           recordsCount,
-          updatedAtIso,
-          ageHours,
-          isEphemeralHost,
+          sha256: serverStore ? computeMirrorPayloadSha256(serverStore) : null,
+          updatedAtIso: chosenUpdatedIso,
+          ageHours: chosenAgeHours,
+          isEphemeralHost: isVercelWithoutExternal,
+          durabilityMode,
+          externalConfigured: Boolean(externalCfg),
+          externalSyncOk: lastExternalSyncOk,
           isPotentiallyStale,
           staleWarningAr
         }
       });
-    } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
+    } catch {
+      res.status(500).json({
+        success: false,
+        errorCode: 'SYNC_PULL_FAILED',
+        message: 'تعذر قراءة بيانات مرآة الخادم بأمان.'
+      });
     }
   });
 
@@ -1490,11 +1883,12 @@ export function createTopStoreApiApp(options?: {
     '/api/sync/push',
     requireServerAuth,
     requireServerRole(['owner']),
-    (req, res) => {
+    async (req, res) => {
       try {
         const authSession = (req as any).authSession as VerifiedSessionInfo;
         const { data, device, cloudRevision, forceMirror, actionGrant } = req.body || {};
 
+        let externalSynced = false;
         if (data && data.tables) {
           const auditResult = auditActiveLedgerPayload(data.tables);
           if (!auditResult.ok) {
@@ -1547,12 +1941,23 @@ export function createTopStoreApiApp(options?: {
           const existingRev = Number(serverStore?.cloudRevision || 0);
           // Never allow an older mirror to overwrite a newer confirmed cloudRevision unless authorized owner forceMirror
           if (!existingRev || incomingRev >= existingRev || (Boolean(forceMirror) && authSession.role === 'owner')) {
+            const nowMs = Date.now();
             if (existingHasRecords && (incomingIsEmpty || Boolean(forceMirror)) && serverStore) {
               saveSafetySnapshotToDisk(serverStore, incomingIsEmpty ? 'pre_purge' : 'pre_force_mirror');
+              lastAutoDiskSnapshotAtMs = nowMs;
+            } else if (
+              existingHasRecords &&
+              serverStore &&
+              incomingRev > existingRev &&
+              nowMs - lastAutoDiskSnapshotAtMs >= 5 * 60 * 1000
+            ) {
+              saveSafetySnapshotToDisk(serverStore, 'auto_pre_advance');
+              lastAutoDiskSnapshotAtMs = nowMs;
             }
             serverStore = { ...data, cloudRevision: incomingRev };
             serverRevision = incomingRev;
             fs.writeFileSync(SYNC_FILE, JSON.stringify(serverStore, null, 2), 'utf-8');
+            externalSynced = await saveMirrorExternally(serverStore);
           }
         }
 
@@ -1565,13 +1970,106 @@ export function createTopStoreApiApp(options?: {
         res.json({
           success: true,
           revision: serverRevision,
+          externalSynced,
+          sha256: serverStore ? computeMirrorPayloadSha256(serverStore) : null,
           timestamp: Date.now()
         });
-      } catch (err: any) {
-        res.status(500).json({ success: false, error: err.message });
+      } catch {
+        res.status(500).json({
+          success: false,
+          errorCode: 'SYNC_PUSH_FAILED',
+          message: 'تعذر حفظ بيانات المزامنة على الخادم.'
+        });
       }
     }
   );
+
+  // Isolated Dry-Run Backup Integrity Verification (zero mutation to active serverStore)
+  app.post('/api/backup/verify', requireServerAuth, requireServerRole(['owner']), (req, res) => {
+    try {
+      const { snapshot, expectedSha256 } = req.body || {};
+      if (!snapshot || !snapshot.tables || typeof snapshot.tables !== 'object') {
+        return res.status(400).json({
+          success: false,
+          ok: false,
+          message: 'بنية النسخة الاحتياطية غير صالحة للفحص.'
+        });
+      }
+      const actualSha256 = computeMirrorPayloadSha256(snapshot);
+      const sha256Matched =
+        typeof expectedSha256 === 'string' && expectedSha256.trim()
+          ? actualSha256 === expectedSha256.trim()
+          : null;
+      const auditResult = auditActiveLedgerPayload(snapshot.tables);
+      const tableCount = Object.keys(snapshot.tables).length;
+      const recordsCount = Object.values(snapshot.tables).reduce<number>(
+        (sum, v) => sum + (Array.isArray(v) ? v.length : 0),
+        0
+      );
+      const ok = Boolean(auditResult.ok) && (sha256Matched === null || sha256Matched) && tableCount >= 37;
+      return res.json({
+        success: true,
+        ok,
+        sha256: actualSha256,
+        sha256Matched,
+        tableCount,
+        recordsCount,
+        totalDebit: auditResult.totalDebit ?? 0,
+        totalCredit: auditResult.totalCredit ?? 0,
+        activeEntriesCount: auditResult.activeEntriesCount ?? 0,
+        totalEntriesCount: auditResult.totalEntriesCount ?? 0,
+        ...(auditResult.error ? { message: auditResult.error } : {})
+      });
+    } catch {
+      return res.status(500).json({
+        success: false,
+        ok: false,
+        message: 'تعذر إتمام فحص النسخة الاحتياطية المعزول.'
+      });
+    }
+  });
+
+  // Live Server Health & Hardening Diagnostics Endpoint
+  app.get('/api/system/health', requireServerAuth, requireServerRole(['owner']), (_req, res) => {
+    try {
+      const externalCfg = resolveExternalMirrorConfig();
+      const snapshotsCount = fs
+        .readdirSync(SAFETY_SNAPSHOTS_DIR)
+        .filter((f) => /^safe_[a-zA-Z0-9_.-]+\.json$/.test(f)).length;
+      const isEphemeralHost = Boolean(process.env.VERCEL && !externalCfg);
+      const durabilityMode = externalCfg
+        ? externalCfg.mode
+        : process.env.VERCEL
+        ? 'ephemeral_tmp'
+        : 'persistent_disk';
+      return res.json({
+        success: true,
+        status: 'healthy',
+        uptimeSec: Math.round((Date.now() - serverBootTimeMs) / 1000),
+        serverRevision,
+        durabilityMode,
+        externalMirrorConfigured: Boolean(externalCfg),
+        externalSyncOk: lastExternalSyncOk,
+        lastExternalSyncAtIso,
+        isEphemeralHost,
+        snapshotsCount,
+        rateLimitWindowMax: RATE_LIMIT_MAX,
+        activeRateBuckets: apiRateLimiter.size,
+        breakers: {
+          externalMirror: breakers.externalMirror.getStatus(),
+          geminiAssistant: breakers.geminiAssistant.getStatus(),
+          firebaseIdentity: breakers.firebaseIdentity.getStatus()
+        },
+        serverTimeIso: new Date().toISOString()
+      });
+    } catch {
+      return res.status(500).json({
+        success: false,
+        errorCode: 'HEALTH_CHECK_FAILED',
+        message: 'تعذر قراءة حالة الخادم.'
+      });
+    }
+  });
 
   // Server-side recoverable safety snapshots (owner-only + server sensitive-action grant + strictly path-confined)
   app.post('/api/backup/snapshot', requireServerAuth, requireServerRole(['owner']), (req, res) => {
@@ -1698,6 +2196,14 @@ export function createTopStoreApiApp(options?: {
       });
     }
 
+    if (!breakers.geminiAssistant.canExecute()) {
+      return res.status(503).json({
+        success: false,
+        errorCode: 'ASSISTANT_CIRCUIT_OPEN',
+        message: 'خدمة المساعد الذكي في حالة تهدئة مؤقتة بسبب تعذر الاتصال المتكرر. حاول بعد 30 ثانية.'
+      });
+    }
+
     try {
       const { message, history, snapshot, queryDetails } = req.body || {};
       if (!message || typeof message !== 'string') {
@@ -1820,6 +2326,8 @@ ${JSON.stringify(queryDetails || {})}`;
         }
       });
 
+      breakers.geminiAssistant.recordSuccess();
+
       const rawText = response.text || '';
       let parsed: any = null;
       try {
@@ -1869,15 +2377,35 @@ ${JSON.stringify(queryDetails || {})}`;
         err?.status === 403 ||
         err?.status === 401;
 
+      if (!isAuthErr) {
+        breakers.geminiAssistant.recordFailure(msg);
+      }
       console.error('[Assistant API Error]', msg);
       return res.status(isAuthErr ? 403 : 500).json({
         success: false,
         errorCode: isAuthErr ? 'API_KEY_INVALID' : 'AI_EXECUTION_ERROR',
         message: isAuthErr
           ? 'تعذر التحقق من مفتاح Gemini API. يرجى التأكد من المفتاح في Settings > Secrets.'
-          : msg
+          : 'تعذر إتمام طلب التحليل الذكي حالياً، يرجى المحاولة لاحقاً.'
       });
     }
+  });
+
+  // Centralized safe error handler (prevents leaking stack traces or internal file paths)
+  app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    if (res.headersSent) return;
+    if (err?.type === 'entity.parse.failed') {
+      return res.status(400).json({
+        success: false,
+        errorCode: 'INVALID_JSON_BODY',
+        message: 'تنسيق بيانات الطلب غير صالح.'
+      });
+    }
+    return res.status(500).json({
+      success: false,
+      errorCode: 'INTERNAL_SERVER_ERROR',
+      message: 'حدث خطأ غير متوقع في الخادم وتم التعامل معه بأمان.'
+    });
   });
 
   return app;
@@ -1915,7 +2443,15 @@ async function startServer() {
   });
 }
 
-if (process.env.TOPSTORE_SKIP_AUTOSTART !== '1' && !process.env.VERCEL) {
+const isMainModule = (() => {
+  try {
+    return Boolean(process.argv[1]) && path.resolve(process.argv[1]) === path.resolve(__filename);
+  } catch {
+    return false;
+  }
+})();
+
+if (isMainModule && process.env.TOPSTORE_SKIP_AUTOSTART !== '1' && !process.env.VERCEL) {
   startServer();
 }
 

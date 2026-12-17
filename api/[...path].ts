@@ -1,31 +1,65 @@
-process.env.TOPSTORE_SKIP_AUTOSTART = '1';
+import type { Express } from 'express';
 
-import { createTopStoreApiApp } from '../server';
+let cachedApp: Express | null = null;
 
-let cachedApp: ReturnType<typeof createTopStoreApiApp> | null = null;
+async function getApp(): Promise<Express> {
+  process.env.TOPSTORE_SKIP_AUTOSTART = '1';
+  if (!cachedApp) {
+    const mod = await import('../server');
+    cachedApp = mod.createTopStoreApiApp();
+  }
+  return cachedApp;
+}
 
-function normalizeVercelApiUrl(req: any): void {
-  const rawUrl = typeof req?.url === 'string' ? req.url : '';
-  if (rawUrl.startsWith('/api/[...path]') || !rawUrl.startsWith('/api/')) {
+export function normalizeVercelApiUrl(req: any): void {
+  const rawUrl = typeof req?.url === 'string' ? req.url : '/';
+  const urlObj = new URL(rawUrl, 'http://localhost');
+
+  const tsPath = urlObj.searchParams.get('__ts_path');
+  if (tsPath !== null) {
+    urlObj.searchParams.delete('__ts_path');
+    const cleanSub = tsPath.replace(/^\/+/, '');
+    const qs = urlObj.searchParams.toString();
+    req.url = `/api/${cleanSub}${qs ? `?${qs}` : ''}`;
+    return;
+  }
+
+  const pathname = urlObj.pathname;
+  if (pathname === '/api/[...path]' || !pathname.startsWith('/api/')) {
     const queryPath = req?.query?.path;
-    const segments = Array.isArray(queryPath)
+    const segmentsFromQueryObj = Array.isArray(queryPath)
       ? queryPath
       : typeof queryPath === 'string' && queryPath.trim()
-      ? [queryPath.trim()]
+      ? queryPath.split('/').filter(Boolean)
       : [];
+    const segmentsFromSearch = urlObj.searchParams.getAll('path').flatMap((v) => v.split('/').filter(Boolean));
+    const segments = segmentsFromQueryObj.length > 0 ? segmentsFromQueryObj : segmentsFromSearch;
+
+    urlObj.searchParams.delete('path');
     if (segments.length > 0) {
-      const urlObj = new URL(rawUrl || '/', 'http://localhost');
-      urlObj.searchParams.delete('path');
       const qs = urlObj.searchParams.toString();
       req.url = `/api/${segments.join('/')}${qs ? `?${qs}` : ''}`;
     }
   }
 }
 
-export default function handler(req: any, res: any) {
-  normalizeVercelApiUrl(req);
-  if (!cachedApp) {
-    cachedApp = createTopStoreApiApp();
+export default async function handler(req: any, res: any) {
+  try {
+    normalizeVercelApiUrl(req);
+    const app = await getApp();
+    return app(req, res);
+  } catch (err: any) {
+    console.error('[Vercel API Handler Error]', err?.message || err);
+    if (!res.headersSent) {
+      res.statusCode = 500;
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.end(
+        JSON.stringify({
+          success: false,
+          errorCode: 'VERCEL_HANDLER_ERROR',
+          message: 'تعذر تشغيل واجهة التحقق على الخادم. يرجى التحقق من متغيرات البيئة وإعدادات النشر.'
+        })
+      );
+    }
   }
-  return cachedApp(req, res);
 }
