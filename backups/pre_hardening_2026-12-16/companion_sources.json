@@ -1,0 +1,96 @@
+{
+  "capturedAt": "2026-12-16T14:21:29.489Z",
+  "cloudFirestoreDirectReadStatus": "BLOCKED_READ_ONLY_CONSTRAINT: firestore.rules requires an active store_sessions/{uid} write to read store_state/main_backup; per Phase 0 zero-write rule, no DB write was performed and server_synced_data.json mirror + local artifacts were backed up cleanly.",
+  "connectedDevices": {
+    "dev_1791837466750_vt17tro": {
+      "deviceId": "dev_1791837466750_vt17tro",
+      "deviceName": "لابتوب / كمبيوتر (ويندوز) - #164",
+      "deviceType": "desktop",
+      "browser": "جوجل كروم (Chrome)",
+      "os": "ويندوز (Windows)",
+      "screenResolution": "1536x864",
+      "lastSyncAt": "2026-11-12T14:13:47.671Z",
+      "lastAction": "push",
+      "recordsCount": {
+        "customers": 47,
+        "orders": 71,
+        "expenses": 210,
+        "journalEntries": 342
+      }
+    }
+  },
+  "companionFilesInventory": [
+    {
+      "path": "src/data/tables/server_synced_data.json",
+      "exists": true,
+      "bytes": 3160974,
+      "sha256": "13b23827c636c36694e1ed21eb671ab61c531ea197acf164be317cbc247a2054"
+    },
+    {
+      "path": "src/data/tables/connected_devices.json",
+      "exists": true,
+      "bytes": 498,
+      "sha256": "e96235cd5874075554b41a62992c717ce34b551d98d2c3beed53a8ea0c4c28ce"
+    },
+    {
+      "path": "src/data/tables/customers_orders.json",
+      "exists": true,
+      "bytes": 50261,
+      "sha256": "5ae4d657462b2471a45e56e230ec19ffda6ee5fbc46421e8ee40db1249da28b6"
+    },
+    {
+      "path": "src/data/tables/expenses_returns_other.json",
+      "exists": true,
+      "bytes": 48284,
+      "sha256": "e2534aa133bebfbbc8b1850145bcf4651bc3db0e2816b04f206daf2737ec6f1a"
+    },
+    {
+      "path": "src/data/tables/journal_lines_part1.json",
+      "exists": true,
+      "bytes": 179279,
+      "sha256": "167a2cacdf7ef22f2364e4eeb89f3578b939cb6f02afd9e702b237a69770e649"
+    },
+    {
+      "path": "src/data/tables/payments_batches_shipments.json",
+      "exists": true,
+      "bytes": 30695,
+      "sha256": "7b795a9a159a54eb2bdc2dc55f6142cd8bc4c83955b9c4b8ac9549b6749986e2"
+    },
+    {
+      "path": "src/data/tables/settings_accounts.json",
+      "exists": true,
+      "bytes": 10346,
+      "sha256": "a7d918221f119bbcd7f1f12d3247c857f862ed9f2da33f70b4caf29e4d8e2aa6"
+    },
+    {
+      "path": "src/data/tables/transactions_part2.json",
+      "exists": true,
+      "bytes": 62536,
+      "sha256": "f9d707848b20c512d1e9655682385e1ad8efd55451ce8b1693775dbd3dec4c2f"
+    },
+    {
+      "path": "src/data/user_backup.json",
+      "exists": true,
+      "bytes": 139,
+      "sha256": "13095dd6e054ee7969a8aa98078b1f3298ab223a18a8c7829aa03a8d9b42858b"
+    },
+    {
+      "path": "src/data/backup/customers_orders.json",
+      "exists": true,
+      "bytes": 52238,
+      "sha256": "f23ec633fc600e5a1333446c81526519ca3eb3a13a9bcd08e488c4a5cf79327f"
+    },
+    {
+      "path": "src/data/backup/settings_accounts_core.json",
+      "exists": true,
+      "bytes": 21502,
+      "sha256": "ed528637bd5feebf7a2aacd0d3ce46d7a6fa0b8c31a9f22bf49ca2b2b3fcff59"
+    },
+    {
+      "path": "backups/firestore_pre_fix_backup_2026-12-03.json",
+      "exists": true,
+      "bytes": 3160940,
+      "sha256": "1150994ea5a4e52378ba7523cf0102c8102e4670c69ba73090ae0d295dc62a46"
+    }
+  ]
+}

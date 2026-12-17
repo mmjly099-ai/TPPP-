@@ -1,0 +1,12 @@
+{
+  "capturedAt": "2026-12-16T14:21:29.489Z",
+  "queuesByScope": {},
+  "summary": {
+    "savedLocallyCount": 0,
+    "pendingSyncCount": 0,
+    "syncedCount": 0,
+    "failedCount": 0,
+    "activePendingCount": 0
+  },
+  "browserLocalStorageNote": "Server-side Node workspace contains 0 disk-stored PendingSyncQueue entries. Browser IndexedDB/localStorage queues reside on client devices and remain untouched."
+}

@@ -688,7 +688,7 @@ async function runHttpTests() {
     });
     assert.equal(failAfterLogout.status, 401);
 
-    // Zero env vars fallback: resolves firestore.rules isAdmin1Email() -> m1193883q@gmail.com, ignores comment admin2@example.com
+    // Zero env vars fallback: resolves firestore.rules isAdmin1Email() -> m1193883q@gmail.com & isAdmin2Email() -> mmjly099@gmail.com
     delete process.env.TOPSTORE_ADMIN1_IDENTIFIER;
     delete process.env.TOPSTORE_ADMIN1_EMAIL;
     delete process.env.TOPSTORE_ADMIN1_PASSWORD;
@@ -699,7 +699,7 @@ async function runHttpTests() {
     const zeroEnvPolicy = await (await fetch(`${baseUrl}/api/auth/policy`)).json();
     assert.equal(zeroEnvPolicy.ready, false);
     assert.equal(zeroEnvPolicy.directFirebaseAuthSupported, true);
-    assert.equal(zeroEnvPolicy.directAdminSlotsCount, 1);
+    assert.equal(zeroEnvPolicy.directAdminSlotsCount, 2);
 
     const rulesAdmin1Tok = signFirebaseIdToken(x509Pair.privateKeyPem, x509Pair.kid, TEST_PROJECT_ID, {
       sub: 'uid_rules_admin_1',
@@ -714,7 +714,20 @@ async function runHttpTests() {
     assert.equal(zeroEnvLoginRes.status, 200);
     assert.equal((await zeroEnvLoginRes.json()).accountKey, 'admin_1');
 
-    // Ensure commented example email in firestore.rules is NEVER accepted
+    const rulesAdmin2Tok = signFirebaseIdToken(x509Pair.privateKeyPem, x509Pair.kid, TEST_PROJECT_ID, {
+      sub: 'uid_rules_admin_2',
+      email: 'mmjly099@gmail.com',
+      email_verified: true
+    });
+    const zeroEnvLogin2Res = await fetch(`${baseUrl}/api/auth/firebase-direct`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ idToken: rulesAdmin2Tok })
+    });
+    assert.equal(zeroEnvLogin2Res.status, 200);
+    assert.equal((await zeroEnvLogin2Res.json()).accountKey, 'admin_2');
+
+    // Ensure unknown or example emails are NEVER accepted
     const commentTrapTok = signFirebaseIdToken(x509Pair.privateKeyPem, x509Pair.kid, TEST_PROJECT_ID, {
       sub: 'uid_comment_trap',
       email: 'admin2@example.com',

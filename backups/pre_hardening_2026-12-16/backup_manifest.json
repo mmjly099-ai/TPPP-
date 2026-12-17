@@ -1,0 +1,25 @@
+{
+  "manifestVersion": "1.0.0",
+  "phase": "Phase 6 Batch 0",
+  "createdAt": "2026-12-16T14:21:29.701Z",
+  "sourceFile": "src/data/tables/server_synced_data.json",
+  "cloudRevision": 1796239690598,
+  "files": {
+    "store_data_backup.json": {
+      "bytes": 3160974,
+      "sha256": "13b23827c636c36694e1ed21eb671ab61c531ea197acf164be317cbc247a2054"
+    },
+    "companion_sources.json": {
+      "bytes": 3304,
+      "sha256": "7be22dd328c5d96d5657cb0170cdb3e8c357acc8a22f264389ec8ddf1f8e84b0"
+    },
+    "pending_sync_queue_backup.json": {
+      "bytes": 409,
+      "sha256": "ac2de7673440b40770cb9b2504e5d770a5e8019cd76120a231b8d1cc2b52f3e1"
+    },
+    "baseline_report.json": {
+      "bytes": 24909,
+      "sha256": "27f8b2d7823e83500a2985eff01b21b0809a4bc2bf9a48582c40ba1ffd8f5478"
+    }
+  }
+}

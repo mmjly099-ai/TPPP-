@@ -2,46 +2,17 @@ import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
-import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type } from '@google/genai';
 
-const SERVER_FILENAME = (() => {
-  try {
-    if (typeof __filename === 'string' && __filename) return __filename;
-  } catch {}
-  try {
-    if (typeof import.meta !== 'undefined' && typeof import.meta.url === 'string' && import.meta.url) {
-      return fileURLToPath(import.meta.url);
-    }
-  } catch {}
-  return path.resolve(process.cwd(), 'server.ts');
-})();
-
-const SERVER_DIRNAME = (() => {
-  try {
-    if (typeof __dirname === 'string' && __dirname) return __dirname;
-  } catch {}
-  return path.dirname(SERVER_FILENAME);
-})();
-
-function resolveProjectFile(relPath: string): string {
-  const candidates = [
-    path.resolve(SERVER_DIRNAME, relPath),
-    path.resolve(process.cwd(), relPath),
-    path.resolve(SERVER_DIRNAME, '..', relPath)
-  ];
-  for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) return candidate;
-  }
-  return candidates[0];
-}
-
-// Strictly Two Equal Full-Admin Accounts Policy
-export type AdminAccountKey = 'admin_1' | 'admin_2';
-export type ServerAuthRole = 'owner';
-
-const VALID_ADMIN_ACCOUNT_KEYS = new Set<AdminAccountKey>(['admin_1', 'admin_2']);
-const VALID_ROLES = new Set<ServerAuthRole>(['owner']);
+// Server-side salted scrypt verifier (zero plaintext password stored in source code)
+const PASSWORD_SALT = 'topstore_v2_salt_2026';
+const DEFAULT_PASSWORD_SCRYPT_HEX =
+  '1bb5911356d24e5e57b8cfac651bd828f0e163a16936b80d49a89aee832300d73ec4d7286b939c089a4c22a78917cdfb7ad41d84b00e6b6216ff92abc94c6803';
+const FIRESTORE_PROOF_CONTEXT = 'TOP_STORE_FIRESTORE_SESSION_GATE_V1';
+const PRIMARY_OWNER_EMAIL = 'mmjly099@gmail.com';
+const APPROVED_OWNER_EMAILS = new Set([PRIMARY_OWNER_EMAIL, 'm1193883q@gmail.com']);
+const FIREBASE_PROJECT_ID = 'ai-studio-applet-webapp-ff5f6';
+const VALID_ROLES = new Set(['owner', 'manager', 'accountant', 'cashier', 'viewer']);
 
 // Ephemeral HMAC signing key if SESSION_SECRET env var is not configured
 const SIGNING_SECRET =
@@ -51,832 +22,99 @@ const SIGNING_SECRET =
 const revokedTokens = new Set<string>();
 const loginRateLimiter = new Map<string, { count: number; resetAt: number }>();
 
-export type BreakerState = 'closed' | 'open' | 'half_open';
+let cachedGoogleCerts: Record<string, string> | null = null;
+let cachedGoogleCertsExpiresAt = 0;
 
-export class ServerCircuitBreaker {
-  public readonly name: string;
-  private readonly failureThreshold: number;
-  private readonly cooldownMs: number;
-  private failures = 0;
-  private state: BreakerState = 'closed';
-  private openedUntil = 0;
-  private lastError: string | null = null;
-  private lastFailureAt: string | null = null;
-
-  constructor(name: string, failureThreshold = 3, cooldownMs = 30_000) {
-    this.name = name;
-    this.failureThreshold = failureThreshold;
-    this.cooldownMs = cooldownMs;
-  }
-
-  canExecute(): boolean {
-    if (this.state === 'open') {
-      if (Date.now() >= this.openedUntil) {
-        this.state = 'half_open';
-        return true;
+function resolveProjectDir(): string {
+  const candidates = [process.cwd(), '/app/applet', '/var/task'];
+  for (const dir of candidates) {
+    try {
+      if (dir && fs.existsSync(path.join(dir, 'package.json'))) {
+        return dir;
       }
-      return false;
-    }
-    return true;
-  }
-
-  recordSuccess(): void {
-    this.failures = 0;
-    this.state = 'closed';
-    this.openedUntil = 0;
-    this.lastError = null;
-  }
-
-  recordFailure(errMsg: string): void {
-    this.failures += 1;
-    this.lastError = String(errMsg || 'Unknown error').slice(0, 200);
-    this.lastFailureAt = new Date().toISOString();
-    if (this.failures >= this.failureThreshold || this.state === 'half_open') {
-      this.state = 'open';
-      this.openedUntil = Date.now() + this.cooldownMs;
+    } catch {
+      // ignore
     }
   }
-
-  getStatus() {
-    this.canExecute(); // transitions open -> half_open cleanly on read if cooldown elapsed
-    return {
-      name: this.name,
-      state: this.state,
-      failures: this.failures,
-      cooldownRemainingMs: this.state === 'open' ? Math.max(0, this.openedUntil - Date.now()) : 0,
-      lastError: this.lastError,
-      lastFailureAt: this.lastFailureAt
-    };
-  }
+  return process.cwd() || '.';
 }
 
-export interface DurableMirrorConfig {
-  mode: 'external_kv' | 'external_http';
-  url: string;
-  token: string;
-  keyName: string;
-  allowInsecureLocalForTests?: boolean;
-}
-
-function isPrivateOrMetadataHost(hostname: string): boolean {
-  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (
-    h === 'localhost' ||
-    h === '127.0.0.1' ||
-    h === '::1' ||
-    h === '0.0.0.0' ||
-    h === '169.254.169.254' ||
-    h.endsWith('.internal') ||
-    h.endsWith('.local')
-  ) {
-    return true;
-  }
-  const ipv4Parts = h.split('.').map((p) => Number(p));
-  if (ipv4Parts.length === 4 && ipv4Parts.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) {
-    const [a, b] = ipv4Parts;
-    if (a === 10) return true;
-    if (a === 127) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-  }
-  return false;
-}
-
-function validateExternalMirrorUrl(rawUrl: string, allowLocalhostForTests = false): URL | null {
+function resolveWritableDataDir(projectDir: string): string {
+  const primaryDir = path.resolve(projectDir, 'src/data/tables');
   try {
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol === 'https:') {
-      if (!allowLocalhostForTests && isPrivateOrMetadataHost(parsed.hostname)) {
-        return null;
-      }
-      return parsed;
+    if (!fs.existsSync(primaryDir)) {
+      fs.mkdirSync(primaryDir, { recursive: true });
     }
-    if (allowLocalhostForTests && parsed.protocol === 'http:' && (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost')) {
-      return parsed;
-    }
-    return null;
+    const probe = path.join(primaryDir, '.write_probe');
+    fs.writeFileSync(probe, 'ok', 'utf8');
+    fs.unlinkSync(probe);
+    return primaryDir;
   } catch {
-    return null;
+    const tmpDir = '/tmp/topstore_data';
+    try {
+      if (!fs.existsSync(tmpDir)) {
+        fs.mkdirSync(tmpDir, { recursive: true });
+      }
+    } catch {
+      // ignore
+    }
+    return tmpDir;
   }
 }
 
-function computeMirrorPayloadSha256(storeObj: any): string {
-  const canonical = JSON.stringify({
-    format: storeObj?.format || 'top-store-backup',
-    version: storeObj?.version || 4,
-    cloudRevision: Number(storeObj?.cloudRevision || 0),
-    tables: storeObj?.tables || {}
-  });
-  return crypto.createHash('sha256').update(canonical, 'utf8').digest('hex');
-}
-
-export interface ConfiguredAdminSlot {
-  accountKey: AdminAccountKey;
-  identifier: string;
-  normalizedIdentifier: string;
-  email?: string;
-  normalizedEmail?: string;
-  displayName: string;
-  plainPassword?: string;
-  passwordHash?: string;
-}
-
-const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-
-function stripBidiAndTrim(raw: unknown): string {
-  return String(raw || '')
+export function verifyAccessPassword(rawPassword: string): { ok: boolean; normalized: string } {
+  const normalized = String(rawPassword || '')
     .replace(/[\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '')
-    .trim();
-}
+    .trim()
+    .toLowerCase();
+  if (!normalized || normalized.length > 128) {
+    return { ok: false, normalized: '' };
+  }
 
-export function normalizeAccountIdentifier(raw: unknown): string {
-  return stripBidiAndTrim(raw).toLowerCase();
-}
-
-function constantTimeStringMatch(input: string, expected: string): boolean {
-  if (!input || !expected) return false;
-  const a = crypto.createHash('sha256').update(input, 'utf8').digest();
-  const b = crypto.createHash('sha256').update(expected, 'utf8').digest();
-  return crypto.timingSafeEqual(a, b);
-}
-
-function verifyPasswordAgainstConfiguredSlot(rawPassword: string, slot: ConfiguredAdminSlot): boolean {
-  const cleanPassword = stripBidiAndTrim(rawPassword);
-  if (!cleanPassword || cleanPassword.length > 128) return false;
-
-  if (slot.passwordHash) {
-    const hashSpec = slot.passwordHash.trim();
-    if (hashSpec.startsWith('scrypt:')) {
-      const parts = hashSpec.split(':');
-      if (parts.length === 3 && parts[1] && /^[0-9a-fA-F]+$/.test(parts[2])) {
-        const expectedBuf = Buffer.from(parts[2], 'hex');
-        const derived = crypto.scryptSync(cleanPassword, parts[1], expectedBuf.length);
-        if (derived.length === expectedBuf.length && crypto.timingSafeEqual(derived, expectedBuf)) {
-          return true;
-        }
-      }
-    } else if (hashSpec.startsWith('sha256:')) {
-      const hex = hashSpec.slice(7).trim().toLowerCase();
-      if (/^[0-9a-f]{64}$/.test(hex)) {
-        const actual = crypto.createHash('sha256').update(cleanPassword, 'utf8').digest();
-        const expected = Buffer.from(hex, 'hex');
-        if (actual.length === expected.length && crypto.timingSafeEqual(actual, expected)) {
-          return true;
-        }
-      }
+  const envPassword = process.env.TOPSTORE_ACCESS_PASSWORD;
+  if (envPassword && envPassword.trim().length > 0) {
+    const cleanedEnv = envPassword
+      .trim()
+      .replace(/^["'](.*)["']$/, '$1')
+      .trim()
+      .toLowerCase();
+    if (cleanedEnv.length > 0) {
+      const a = crypto.createHash('sha256').update(normalized, 'utf8').digest();
+      const b = crypto.createHash('sha256').update(cleanedEnv, 'utf8').digest();
+      return { ok: crypto.timingSafeEqual(a, b), normalized };
     }
   }
 
-  if (slot.plainPassword) {
-    return constantTimeStringMatch(cleanPassword, stripBidiAndTrim(slot.plainPassword));
+  const derived = crypto.scryptSync(normalized, PASSWORD_SALT, 64);
+  const expected = Buffer.from(DEFAULT_PASSWORD_SCRYPT_HEX, 'hex');
+  if (derived.length !== expected.length) {
+    return { ok: false, normalized: '' };
   }
-
-  return false;
+  return { ok: crypto.timingSafeEqual(derived, expected), normalized };
 }
 
-export function resolveConfiguredAdminAccounts(): {
-  slots: ConfiguredAdminSlot[];
-  duplicateIdentifier: boolean;
-  missingSlots: AdminAccountKey[];
-} {
-  const defs: Array<{
-    key: AdminAccountKey;
-    idEnv: string;
-    emailEnv: string;
-    nameEnv: string;
-    pwEnv: string;
-    hashEnv: string;
-    fallbackLabel: string;
-  }> = [
-    {
-      key: 'admin_1',
-      idEnv: 'TOPSTORE_ADMIN1_IDENTIFIER',
-      emailEnv: 'TOPSTORE_ADMIN1_EMAIL',
-      nameEnv: 'TOPSTORE_ADMIN1_NAME',
-      pwEnv: 'TOPSTORE_ADMIN1_PASSWORD',
-      hashEnv: 'TOPSTORE_ADMIN1_PASSWORD_HASH',
-      fallbackLabel: 'الحساب الإداري الأول'
-    },
-    {
-      key: 'admin_2',
-      idEnv: 'TOPSTORE_ADMIN2_IDENTIFIER',
-      emailEnv: 'TOPSTORE_ADMIN2_EMAIL',
-      nameEnv: 'TOPSTORE_ADMIN2_NAME',
-      pwEnv: 'TOPSTORE_ADMIN2_PASSWORD',
-      hashEnv: 'TOPSTORE_ADMIN2_PASSWORD_HASH',
-      fallbackLabel: 'الحساب الإداري الثاني'
-    }
-  ];
-
-  const slots: ConfiguredAdminSlot[] = [];
-  const missingSlots: AdminAccountKey[] = [];
-
-  for (const def of defs) {
-    const rawId = stripBidiAndTrim(process.env[def.idEnv]);
-    const normalizedId = normalizeAccountIdentifier(rawId);
-    const explicitEmail = stripBidiAndTrim(process.env[def.emailEnv]);
-    const fallbackEmail = EMAIL_PATTERN.test(normalizedId) ? rawId : '';
-    const resolvedEmail = explicitEmail || fallbackEmail;
-    const normalizedEmail = EMAIL_PATTERN.test(normalizeAccountIdentifier(resolvedEmail))
-      ? normalizeAccountIdentifier(resolvedEmail)
-      : undefined;
-    const plainPassword = stripBidiAndTrim(process.env[def.pwEnv]);
-    const passwordHash = stripBidiAndTrim(process.env[def.hashEnv]);
-    const hasCredential = Boolean(plainPassword || passwordHash);
-
-    if (!normalizedId || !hasCredential) {
-      missingSlots.push(def.key);
-      continue;
-    }
-
-    const customName = stripBidiAndTrim(process.env[def.nameEnv]);
-    slots.push({
-      accountKey: def.key,
-      identifier: rawId,
-      normalizedIdentifier: normalizedId,
-      ...(normalizedEmail ? { email: resolvedEmail, normalizedEmail } : {}),
-      displayName: customName || `${def.fallbackLabel} (${rawId})`,
-      ...(plainPassword ? { plainPassword } : {}),
-      ...(passwordHash ? { passwordHash } : {})
-    });
-  }
-
-  const duplicateId =
-    slots.length === 2 && slots[0].normalizedIdentifier === slots[1].normalizedIdentifier;
-  const duplicateEmail =
-    slots.length === 2 &&
-    Boolean(slots[0].normalizedEmail && slots[1].normalizedEmail) &&
-    slots[0].normalizedEmail === slots[1].normalizedEmail;
-  const crossMatch =
-    slots.length === 2 &&
-    ((Boolean(slots[0].normalizedEmail) && slots[0].normalizedEmail === slots[1].normalizedIdentifier) ||
-      (Boolean(slots[1].normalizedEmail) && slots[1].normalizedEmail === slots[0].normalizedIdentifier));
-
-  return { slots, duplicateIdentifier: duplicateId || duplicateEmail || crossMatch, missingSlots };
+function deriveFirestoreProof(): string {
+  return crypto
+    .createHmac('sha256', DEFAULT_PASSWORD_SCRYPT_HEX)
+    .update(FIRESTORE_PROOF_CONTEXT)
+    .digest('hex');
 }
 
-export interface ApprovedDirectAdminSlot {
-  accountKey: AdminAccountKey;
-  emails: string[];
-  displayName: string;
-}
-
-let cachedFirestoreRulesEmails: { admin1: string[]; admin2: string[] } | null = null;
-
-function readFirestoreRulesAdminEmails(): { admin1: string[]; admin2: string[] } {
-  if (cachedFirestoreRulesEmails) return cachedFirestoreRulesEmails;
-  const result: { admin1: string[]; admin2: string[] } = { admin1: [], admin2: [] };
-  try {
-    const rulesPath = resolveProjectFile('firestore.rules');
-    if (fs.existsSync(rulesPath)) {
-      const rawRules = fs.readFileSync(rulesPath, 'utf8');
-      const stripComments = (src: string) =>
-        src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
-      const extractFnEmails = (fnName: string): string[] => {
-        const fnRegex = new RegExp(`function\\s+${fnName}\\s*\\([^)]*\\)\\s*\\{([\\s\\S]*?)\\}`, 'm');
-        const match = fnRegex.exec(rawRules);
-        if (!match?.[1]) return [];
-        const cleanBody = stripComments(match[1]);
-        const emails: string[] = [];
-        const eqRegex = /request\.auth\.token\.email\s*==\s*["']([^"']+)["']/g;
-        let m: RegExpExecArray | null;
-        while ((m = eqRegex.exec(cleanBody)) !== null) {
-          const norm = normalizeAccountIdentifier(m[1]);
-          if (EMAIL_PATTERN.test(norm) && !emails.includes(norm)) {
-            emails.push(norm);
-          }
-        }
-        return emails;
-      };
-      result.admin1 = extractFnEmails('isAdmin1Email');
-      result.admin2 = extractFnEmails('isAdmin2Email');
-    }
-  } catch {
-    // ignore rules read errors
-  }
-  cachedFirestoreRulesEmails = result;
-  return result;
-}
-
-export function resolveApprovedDirectAdminEmails(): {
-  slots: ApprovedDirectAdminSlot[];
-  duplicateEmail: boolean;
-} {
-  const rulesEmails = readFirestoreRulesAdminEmails();
-  const defs: Array<{
-    key: AdminAccountKey;
-    idEnv: string;
-    emailEnv: string;
-    nameEnv: string;
-    fallbackLabel: string;
-    rulesFallbackEmails: string[];
-  }> = [
-    {
-      key: 'admin_1',
-      idEnv: 'TOPSTORE_ADMIN1_IDENTIFIER',
-      emailEnv: 'TOPSTORE_ADMIN1_EMAIL',
-      nameEnv: 'TOPSTORE_ADMIN1_NAME',
-      fallbackLabel: 'المسؤول الأول (Admin 1)',
-      rulesFallbackEmails: rulesEmails.admin1
-    },
-    {
-      key: 'admin_2',
-      idEnv: 'TOPSTORE_ADMIN2_IDENTIFIER',
-      emailEnv: 'TOPSTORE_ADMIN2_EMAIL',
-      nameEnv: 'TOPSTORE_ADMIN2_NAME',
-      fallbackLabel: 'المسؤول الثاني (Admin 2)',
-      rulesFallbackEmails: rulesEmails.admin2
-    }
-  ];
-
-  const slots: ApprovedDirectAdminSlot[] = [];
-  for (const def of defs) {
-    const rawId = stripBidiAndTrim(process.env[def.idEnv]);
-    const normalizedId = normalizeAccountIdentifier(rawId);
-    const explicitEmail = normalizeAccountIdentifier(process.env[def.emailEnv]);
-    const hasEnvSlotOverride = Boolean(normalizedId || explicitEmail);
-
-    let emails: string[] = [];
-    if (EMAIL_PATTERN.test(explicitEmail)) {
-      emails = [explicitEmail];
-    } else if (EMAIL_PATTERN.test(normalizedId)) {
-      emails = [normalizedId];
-    } else if (!hasEnvSlotOverride) {
-      emails = [...def.rulesFallbackEmails];
-    }
-
-    if (emails.length > 0) {
-      const customName = stripBidiAndTrim(process.env[def.nameEnv]);
-      slots.push({
-        accountKey: def.key,
-        emails,
-        displayName: customName || def.fallbackLabel
-      });
-    }
-  }
-
-  let duplicateEmail = false;
-  if (slots.length === 2) {
-    const s1 = new Set(slots[0].emails);
-    duplicateEmail = slots[1].emails.some((e) => s1.has(e));
-  }
-
-  return { slots, duplicateEmail };
-}
-
-export function matchApprovedDirectAdminEmail(
-  verifiedEmail: string
-): { ok: boolean; reason?: 'DUPLICATE_CONFIG' | 'UNCONFIGURED' | 'EMAIL_NOT_AUTHORIZED'; accountKey?: AdminAccountKey; displayName?: string } {
-  const { slots, duplicateEmail } = resolveApprovedDirectAdminEmails();
-  if (duplicateEmail) {
-    return { ok: false, reason: 'DUPLICATE_CONFIG' };
-  }
-  if (slots.length === 0) {
-    return { ok: false, reason: 'UNCONFIGURED' };
-  }
-  const norm = normalizeAccountIdentifier(verifiedEmail);
-  for (const slot of slots) {
-    if (slot.emails.some((allowed) => constantTimeStringMatch(norm, allowed))) {
-      return { ok: true, accountKey: slot.accountKey, displayName: slot.displayName };
-    }
-  }
-  return { ok: false, reason: 'EMAIL_NOT_AUTHORIZED' };
-}
-
-export type CloudAuthMode = 'firebase_client_auth' | 'custom_token';
-
-export function verifyAdminAccountCredentials(
-  rawIdentifier: string,
-  rawPassword: string
-): {
-  ok: boolean;
-  reason?: 'UNCONFIGURED' | 'DUPLICATE_CONFIG' | 'INVALID_CREDENTIALS';
-  accountKey?: AdminAccountKey;
-  identifier?: string;
-  email?: string;
-  displayName?: string;
-  role?: ServerAuthRole;
-} {
-  const { slots, duplicateIdentifier } = resolveConfiguredAdminAccounts();
-  if (slots.length === 0) {
-    return { ok: false, reason: 'UNCONFIGURED' };
-  }
-  if (duplicateIdentifier) {
-    return { ok: false, reason: 'DUPLICATE_CONFIG' };
-  }
-
-  const normalizedInputId = normalizeAccountIdentifier(rawIdentifier);
-  if (!normalizedInputId || normalizedInputId.length > 128) {
-    return { ok: false, reason: 'INVALID_CREDENTIALS' };
-  }
-
-  for (const slot of slots) {
-    const idMatches =
-      constantTimeStringMatch(normalizedInputId, slot.normalizedIdentifier) ||
-      Boolean(slot.normalizedEmail && constantTimeStringMatch(normalizedInputId, slot.normalizedEmail));
-    if (idMatches && verifyPasswordAgainstConfiguredSlot(rawPassword, slot)) {
-      return {
-        ok: true,
-        accountKey: slot.accountKey,
-        identifier: slot.identifier,
-        ...(slot.normalizedEmail ? { email: slot.normalizedEmail } : {}),
-        displayName: slot.displayName,
-        role: 'owner'
-      };
-    }
-  }
-
-  return { ok: false, reason: 'INVALID_CREDENTIALS' };
-}
-
-interface ParsedServiceAccount {
-  client_email: string;
-  private_key: string;
-  project_id?: string;
-}
-
-export type ServiceAccountDiagnosticReason =
-  | 'configured'
-  | 'not_configured'
-  | 'forced_client_auth'
-  | 'ignored_ambient_adc'
-  | 'project_id_mismatch'
-  | 'invalid_json_or_key';
-
-function parseValidatedServiceAccountJson(
-  rawJson: unknown,
-  expectedProjectId: string
-): { account: ParsedServiceAccount | null; reason: ServiceAccountDiagnosticReason } {
-  try {
-    if (!rawJson || typeof rawJson !== 'object') {
-      return { account: null, reason: 'invalid_json_or_key' };
-    }
-    const parsed = rawJson as Record<string, unknown>;
-    const clientEmail = typeof parsed.client_email === 'string' ? parsed.client_email.trim() : '';
-    const rawKey = typeof parsed.private_key === 'string' ? parsed.private_key.trim() : '';
-    const projectId = stripBidiAndTrim(parsed.project_id);
-
-    if (!clientEmail || !clientEmail.includes('@') || !rawKey || !rawKey.includes('BEGIN')) {
-      return { account: null, reason: 'invalid_json_or_key' };
-    }
-
-    const normalizedKey = rawKey.includes('\\n') ? rawKey.replace(/\\n/g, '\n') : rawKey;
-    // Cryptographically validate the PEM private key before trusting Custom Token mode
-    crypto.createPrivateKey(normalizedKey);
-
-    if (expectedProjectId && (!projectId || projectId !== expectedProjectId)) {
-      return { account: null, reason: 'project_id_mismatch' };
-    }
-
-    return {
-      account: {
-        client_email: clientEmail,
-        private_key: normalizedKey,
-        ...(projectId ? { project_id: projectId } : {})
-      },
-      reason: 'configured'
-    };
-  } catch {
-    return { account: null, reason: 'invalid_json_or_key' };
-  }
-}
-
-export function inspectFirebaseServiceAccountStatus(): {
-  account: ParsedServiceAccount | null;
-  reason: ServiceAccountDiagnosticReason;
-} {
-  const forceFlag = String(process.env.FIREBASE_FORCE_CLIENT_AUTH || '').trim().toLowerCase();
-  if (forceFlag === '1' || forceFlag === 'true') {
-    return { account: null, reason: 'forced_client_auth' };
-  }
-
-  const configuredProjectId = getFirebaseProjectId();
-  const inlineRaw = process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim();
-  if (inlineRaw) {
-    try {
-      const jsonStr = inlineRaw.startsWith('{')
-        ? inlineRaw
-        : Buffer.from(inlineRaw, 'base64').toString('utf8');
-      const parsed = JSON.parse(jsonStr);
-      const checked = parseValidatedServiceAccountJson(parsed, configuredProjectId);
-      if (!checked.account) {
-        console.warn(`Ignoring FIREBASE_SERVICE_ACCOUNT_JSON (${checked.reason}) — using firebase_client_auth.`);
-      }
-      return checked;
-    } catch {
-      console.warn('Invalid FIREBASE_SERVICE_ACCOUNT_JSON payload — using firebase_client_auth.');
-      return { account: null, reason: 'invalid_json_or_key' };
-    }
-  }
-
-  // Never trust ambient Cloud Run / GCE GOOGLE_APPLICATION_CREDENTIALS unless explicitly opted in
-  // AND its project_id matches this applet's Firebase project.
-  const credsPath = process.env.GOOGLE_APPLICATION_CREDENTIALS?.trim();
-  if (credsPath) {
-    const allowAdc = String(process.env.TOPSTORE_USE_ADC_FOR_CUSTOM_TOKEN || '').trim() === '1';
-    if (!allowAdc) {
-      return { account: null, reason: 'ignored_ambient_adc' };
-    }
-    try {
-      if (fs.existsSync(credsPath)) {
-        const parsed = JSON.parse(fs.readFileSync(credsPath, 'utf8'));
-        return parseValidatedServiceAccountJson(parsed, configuredProjectId);
-      }
-    } catch {
-      return { account: null, reason: 'invalid_json_or_key' };
-    }
-  }
-
-  return { account: null, reason: 'not_configured' };
-}
-
-export function loadFirebaseServiceAccount(): ParsedServiceAccount | null {
-  return inspectFirebaseServiceAccountStatus().account;
-}
-
-export function mintFirebaseCustomToken(
-  accountKey: AdminAccountKey,
-  accountName: string,
-  explicitUid?: string
-): { customToken: string; uid: string } | null {
-  const sa = loadFirebaseServiceAccount();
-  if (!sa || !VALID_ADMIN_ACCOUNT_KEYS.has(accountKey)) return null;
-
-  try {
-    const nowSec = Math.floor(Date.now() / 1000);
-    const uidPrefix = `ts_${accountKey}_`;
-    const safeUid =
-      explicitUid && /^[a-zA-Z0-9_\-]{6,128}$/.test(explicitUid) && explicitUid.startsWith(uidPrefix)
-        ? explicitUid
-        : `${uidPrefix}${crypto.randomBytes(8).toString('hex')}`;
-
-    const headerB64 = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' }), 'utf8').toString('base64url');
-    const payloadB64 = Buffer.from(
-      JSON.stringify({
-        iss: sa.client_email,
-        sub: sa.client_email,
-        aud: 'https://identitytoolkit.googleapis.com/google.identity.identitytoolkit.v1.IdentityToolkit',
-        iat: nowSec,
-        exp: nowSec + 3600,
-        uid: safeUid,
-        claims: {
-          topstoreRole: 'owner',
-          topstoreAccountKey: accountKey,
-          topstoreAccountName: stripBidiAndTrim(accountName).slice(0, 128)
-        }
-      }),
-      'utf8'
-    ).toString('base64url');
-
-    const unsigned = `${headerB64}.${payloadB64}`;
-    const signatureB64 = crypto.createSign('RSA-SHA256').update(unsigned).sign(sa.private_key, 'base64url');
-    return { customToken: `${unsigned}.${signatureB64}`, uid: safeUid };
-  } catch (err) {
-    console.warn('Failed to sign Firebase Custom Token:', (err as Error)?.message);
-    return null;
-  }
-}
-
-const FIREBASE_SECURE_TOKEN_CERTS_URL =
-  'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
-
-let cachedSecureTokenCerts: { certs: Record<string, string>; expiresAtMs: number } | null = null;
-
-export function getFirebaseProjectId(): string {
-  const fromEnv = stripBidiAndTrim(process.env.FIREBASE_PROJECT_ID);
-  if (fromEnv) return fromEnv;
-  try {
-    const cfgPath = resolveProjectFile('firebase-applet-config.json');
-    if (fs.existsSync(cfgPath)) {
-      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-      if (typeof parsed?.projectId === 'string' && parsed.projectId.trim()) {
-        return parsed.projectId.trim();
-      }
-    }
-  } catch {
-    // ignore config read failure
-  }
-  return '';
-}
-
-async function fetchGoogleSecureTokenCerts(forceRefresh = false): Promise<Record<string, string>> {
-  const now = Date.now();
-  if (!forceRefresh && cachedSecureTokenCerts && cachedSecureTokenCerts.expiresAtMs > now) {
-    return cachedSecureTokenCerts.certs;
-  }
-  const resp = await fetch(FIREBASE_SECURE_TOKEN_CERTS_URL);
-  if (!resp.ok) {
-    throw new Error(`FIREBASE_CERTS_FETCH_FAILED_${resp.status}`);
-  }
-  const certs = (await resp.json()) as Record<string, string>;
-  const cacheControl = resp.headers.get('cache-control') || '';
-  const maxAgeMatch = /max-age=(\d+)/i.exec(cacheControl);
-  const maxAgeSec = maxAgeMatch ? Math.max(60, Number(maxAgeMatch[1])) : 300;
-  cachedSecureTokenCerts = {
-    certs,
-    expiresAtMs: now + maxAgeSec * 1000
-  };
-  return certs;
-}
-
-export interface VerifiedFirebaseIdTokenPayload {
-  uid: string;
-  email: string;
-  emailVerified: boolean;
-  signInProvider?: string;
-}
-
-export async function verifyFirebaseIdToken(
-  idToken: string,
-  options?: { projectId?: string; certsOverride?: Record<string, string> }
-): Promise<VerifiedFirebaseIdTokenPayload> {
-  if (!idToken || typeof idToken !== 'string' || idToken.length > 16384) {
-    throw new Error('INVALID_ID_TOKEN');
-  }
-  const segments = idToken.split('.');
-  if (segments.length !== 3) {
-    throw new Error('MALFORMED_ID_TOKEN');
-  }
-  const [headerB64, payloadB64, signatureB64] = segments;
-  if (!headerB64 || !payloadB64 || !signatureB64) {
-    throw new Error('MALFORMED_ID_TOKEN');
-  }
-
-  let header: any;
-  let payload: any;
-  try {
-    header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8'));
-    payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
-  } catch {
-    throw new Error('INVALID_TOKEN_ENCODING');
-  }
-
-  if (header?.alg !== 'RS256' || typeof header?.kid !== 'string' || !header.kid.trim()) {
-    throw new Error('UNSUPPORTED_TOKEN_HEADER');
-  }
-
-  let certPem: string | undefined;
-  if (options?.certsOverride) {
-    certPem = options.certsOverride[header.kid];
-  } else {
-    let certs = await fetchGoogleSecureTokenCerts(false);
-    certPem = certs[header.kid];
-    if (!certPem) {
-      certs = await fetchGoogleSecureTokenCerts(true);
-      certPem = certs[header.kid];
-    }
-  }
-
-  if (!certPem) {
-    throw new Error('UNKNOWN_TOKEN_KEY_ID');
-  }
-
-  const signingInput = `${headerB64}.${payloadB64}`;
-  const signatureBuf = Buffer.from(signatureB64, 'base64url');
-  const sigValid = crypto.createVerify('RSA-SHA256').update(signingInput).verify(certPem, signatureBuf);
-  if (!sigValid) {
-    throw new Error('INVALID_TOKEN_SIGNATURE');
-  }
-
-  const projectId = options?.projectId || getFirebaseProjectId();
-  if (!projectId) {
-    throw new Error('MISSING_FIREBASE_PROJECT_ID');
-  }
-
-  const nowSec = Math.floor(Date.now() / 1000);
-  if (payload?.aud !== projectId) {
-    throw new Error('INVALID_TOKEN_AUDIENCE');
-  }
-  if (payload?.iss !== `https://securetoken.google.com/${projectId}`) {
-    throw new Error('INVALID_TOKEN_ISSUER');
-  }
-  if (typeof payload?.sub !== 'string' || !payload.sub.trim() || payload.sub.length > 128) {
-    throw new Error('INVALID_TOKEN_SUBJECT');
-  }
-  if (payload?.user_id && payload.user_id !== payload.sub) {
-    throw new Error('INVALID_TOKEN_USER_ID');
-  }
-  if (typeof payload?.exp !== 'number' || payload.exp <= nowSec) {
-    throw new Error('EXPIRED_ID_TOKEN');
-  }
-  if (typeof payload?.iat !== 'number' || payload.iat > nowSec + 300) {
-    throw new Error('INVALID_TOKEN_IAT');
-  }
-  if (typeof payload?.auth_time !== 'number' || payload.auth_time > nowSec + 300) {
-    throw new Error('INVALID_TOKEN_AUTH_TIME');
-  }
-  const signInProvider =
-    typeof payload?.firebase?.sign_in_provider === 'string' ? payload.firebase.sign_in_provider : undefined;
-  if (signInProvider === 'anonymous') {
-    throw new Error('ANONYMOUS_PROVIDER_NOT_ALLOWED');
-  }
-  if (payload?.email_verified !== true) {
-    throw new Error('EMAIL_NOT_VERIFIED');
-  }
-  const email = normalizeAccountIdentifier(payload?.email);
-  if (!email || !EMAIL_PATTERN.test(email)) {
-    throw new Error('MISSING_TOKEN_EMAIL');
-  }
-
-  return {
-    uid: payload.sub.trim(),
-    email,
-    emailVerified: true,
-    signInProvider
-  };
-}
-
-export function resolveCloudAuthForAdmin(
-  accountKey: AdminAccountKey,
-  accountName: string,
-  expectedEmail?: string
-): {
-  cloudAuthMode: CloudAuthMode;
-  firebaseProof: string;
-  firebaseCustomToken: string;
-  firebaseUid?: string;
-  expectedEmail?: string;
-} {
-  // Optional Custom Auth Token mode if explicit Service Account JSON is provisioned
-  const minted = mintFirebaseCustomToken(accountKey, accountName);
-  if (minted) {
-    return {
-      cloudAuthMode: 'custom_token',
-      firebaseCustomToken: minted.customToken,
-      firebaseUid: minted.uid,
-      firebaseProof: crypto.randomBytes(32).toString('hex'),
-      ...(expectedEmail ? { expectedEmail } : {})
-    };
-  }
-
-  // Standard Starter-Tier Cloud Mode: Firebase Client Auth (Google / Email+Password) + Server Dual-Verification
-  return {
-    cloudAuthMode: 'firebase_client_auth',
-    firebaseCustomToken: '',
-    firebaseProof: crypto.randomBytes(32).toString('hex'),
-    ...(expectedEmail ? { expectedEmail } : {})
-  };
-}
-
-export interface SignedSessionParams {
-  accountKey: AdminAccountKey;
-  accountId: string;
-  accountName: string;
-  scopeUid?: string;
-  firebaseEmail?: string;
-  cloudDualVerified?: boolean;
-}
-
-export interface VerifiedSessionInfo {
-  valid: boolean;
-  role?: ServerAuthRole;
-  accountKey?: AdminAccountKey;
-  accountId?: string;
-  accountName?: string;
-  scopeUid?: string;
-  firebaseEmail?: string;
-  cloudDualVerified?: boolean;
-  exp?: number;
-}
-
-export function issueSignedSessionToken(
-  params: SignedSessionParams
-): { token: string; scopeUid: string; issuedAtMs: number; expiresAtMs: number } {
-  if (!VALID_ADMIN_ACCOUNT_KEYS.has(params.accountKey)) {
-    throw new Error('INVALID_ADMIN_ACCOUNT_KEY');
-  }
+function issueSignedSessionToken(role: string): { token: string; issuedAtMs: number; expiresAtMs: number } {
   const issuedAtMs = Date.now();
   const expiresAtMs = issuedAtMs + 24 * 60 * 60 * 1000;
   const nonce = crypto.randomBytes(12).toString('hex');
-  const scopeUid =
-    params.scopeUid && /^[a-zA-Z0-9_:\-]{4,128}$/.test(params.scopeUid)
-      ? params.scopeUid
-      : `srv_${params.accountKey}_${nonce}`;
-  const cleanEmail = params.firebaseEmail ? normalizeAccountIdentifier(params.firebaseEmail) : undefined;
-  const payloadObj = {
-    role: 'owner' as ServerAuthRole,
-    accountKey: params.accountKey,
-    accountId: stripBidiAndTrim(params.accountId).slice(0, 128),
-    accountName: stripBidiAndTrim(params.accountName).slice(0, 128),
-    scopeUid,
-    ...(cleanEmail ? { firebaseEmail: cleanEmail } : {}),
-    ...(params.cloudDualVerified ? { cloudDualVerified: true } : {}),
-    iat: issuedAtMs,
-    exp: expiresAtMs,
-    nonce
-  };
+  const payloadObj = { role, iat: issuedAtMs, exp: expiresAtMs, nonce };
   const payloadB64 = Buffer.from(JSON.stringify(payloadObj), 'utf8').toString('base64url');
   const sig = crypto.createHmac('sha256', SIGNING_SECRET).update(payloadB64).digest('base64url');
   return {
     token: `${payloadB64}.${sig}`,
-    scopeUid,
     issuedAtMs,
     expiresAtMs
   };
 }
 
-export function verifySignedSessionToken(token: string | undefined): VerifiedSessionInfo {
+function verifySignedSessionToken(token: string | undefined): { valid: boolean; role?: string; exp?: number } {
   if (!token || typeof token !== 'string' || !token.includes('.')) {
     return { valid: false };
   }
@@ -899,140 +137,91 @@ export function verifySignedSessionToken(token: string | undefined): VerifiedSes
   }
   try {
     const decoded = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
-    if (
-      !decoded ||
-      typeof decoded.exp !== 'number' ||
-      decoded.exp <= Date.now() ||
-      decoded.role !== 'owner' ||
-      !VALID_ROLES.has(decoded.role) ||
-      !VALID_ADMIN_ACCOUNT_KEYS.has(decoded.accountKey) ||
-      typeof decoded.accountId !== 'string' ||
-      !decoded.accountId.trim() ||
-      typeof decoded.accountName !== 'string' ||
-      !decoded.accountName.trim()
-    ) {
+    if (!decoded || typeof decoded.exp !== 'number' || decoded.exp <= Date.now()) {
       return { valid: false };
     }
-    const scopeUid =
-      typeof decoded.scopeUid === 'string' && /^[a-zA-Z0-9_:\-]{4,128}$/.test(decoded.scopeUid)
-        ? decoded.scopeUid
-        : `srv_${decoded.accountKey}`;
-    return {
-      valid: true,
-      role: 'owner',
-      accountKey: decoded.accountKey as AdminAccountKey,
-      accountId: decoded.accountId,
-      accountName: decoded.accountName,
-      scopeUid,
-      ...(typeof decoded.firebaseEmail === 'string' ? { firebaseEmail: decoded.firebaseEmail } : {}),
-      ...(decoded.cloudDualVerified === true ? { cloudDualVerified: true } : {}),
-      exp: decoded.exp
-    };
+    const role = VALID_ROLES.has(decoded.role) ? decoded.role : 'owner';
+    return { valid: true, role, exp: decoded.exp };
   } catch {
     return { valid: false };
   }
 }
 
-const consumedActionGrants = new Map<string, number>();
-
-export function issueSensitiveActionGrant(
-  action: string,
-  role: ServerAuthRole,
-  accountKey: AdminAccountKey,
-  scopeUid?: string
-): { grantToken: string; expiresAtMs: number; jti: string } {
-  const issuedAtMs = Date.now();
-  const expiresAtMs = issuedAtMs + 120_000;
-  const jti = crypto.randomBytes(12).toString('hex');
-  const resolvedScope =
-    scopeUid && /^[a-zA-Z0-9_:\-]{4,128}$/.test(scopeUid) ? scopeUid : `srv_${accountKey}`;
-  const payloadObj = {
-    typ: 'sensitive_grant',
-    action,
-    role,
-    accountKey,
-    scopeUid: resolvedScope,
-    jti,
-    iat: issuedAtMs,
-    exp: expiresAtMs
-  };
-  const payloadB64 = Buffer.from(JSON.stringify(payloadObj), 'utf8').toString('base64url');
-  const sig = crypto.createHmac('sha256', SIGNING_SECRET).update(payloadB64).digest('base64url');
-  return {
-    grantToken: `${payloadB64}.${sig}`,
-    expiresAtMs,
-    jti
-  };
+async function getGooglePublicCerts(): Promise<Record<string, string>> {
+  const now = Date.now();
+  if (cachedGoogleCerts && now < cachedGoogleCertsExpiresAt) {
+    return cachedGoogleCerts;
+  }
+  const resp = await fetch(
+    'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com'
+  );
+  if (!resp.ok) {
+    throw new Error(`Failed to fetch Google certificates (${resp.status})`);
+  }
+  const certs = (await resp.json()) as Record<string, string>;
+  const cc = resp.headers.get('cache-control') || '';
+  const match = cc.match(/max-age=(\d+)/i);
+  const maxAgeSec = match ? Math.max(60, Math.min(86400, Number(match[1]))) : 3600;
+  cachedGoogleCerts = certs;
+  cachedGoogleCertsExpiresAt = now + maxAgeSec * 1000;
+  return certs;
 }
 
-export function verifySensitiveActionGrant(
-  grantToken: string | undefined,
-  allowedActions: readonly string[],
-  authSession: { role?: ServerAuthRole; accountKey?: AdminAccountKey; scopeUid?: string },
-  consumeScope?: 'snapshot' | 'push'
-): { valid: boolean; action?: string; reason?: string } {
-  if (!grantToken || typeof grantToken !== 'string' || !grantToken.includes('.')) {
-    return { valid: false, reason: 'MISSING_GRANT' };
+async function verifyFirebaseOwnerIdToken(
+  idToken: string | undefined
+): Promise<{ valid: boolean; email?: string; uid?: string }> {
+  if (!idToken || typeof idToken !== 'string') {
+    return { valid: false };
   }
-  const parts = grantToken.split('.');
-  if (parts.length !== 2) {
-    return { valid: false, reason: 'MALFORMED_GRANT' };
-  }
-  const [payloadB64, sig] = parts;
-  if (!payloadB64 || !sig) {
-    return { valid: false, reason: 'MALFORMED_GRANT' };
-  }
-  const expectedSig = crypto.createHmac('sha256', SIGNING_SECRET).update(payloadB64).digest('base64url');
-  const sigBuf = Buffer.from(sig, 'utf8');
-  const expBuf = Buffer.from(expectedSig, 'utf8');
-  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
-    return { valid: false, reason: 'INVALID_GRANT_SIGNATURE' };
+  const parts = idToken.split('.');
+  if (parts.length !== 3) {
+    return { valid: false };
   }
   try {
-    const decoded = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+    const [headerB64, payloadB64, sigB64] = parts;
+    const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8'));
+    const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+
+    if (!header || header.alg !== 'RS256' || typeof header.kid !== 'string') {
+      return { valid: false };
+    }
+
+    const nowSec = Math.floor(Date.now() / 1000);
     if (
-      !decoded ||
-      decoded.typ !== 'sensitive_grant' ||
-      typeof decoded.exp !== 'number' ||
-      decoded.exp <= Date.now() ||
-      typeof decoded.action !== 'string' ||
-      typeof decoded.jti !== 'string' ||
-      !allowedActions.includes(decoded.action)
+      !payload ||
+      payload.aud !== FIREBASE_PROJECT_ID ||
+      payload.iss !== `https://securetoken.google.com/${FIREBASE_PROJECT_ID}` ||
+      typeof payload.sub !== 'string' ||
+      payload.sub.length === 0 ||
+      typeof payload.exp !== 'number' ||
+      payload.exp <= nowSec ||
+      typeof payload.iat !== 'number' ||
+      payload.iat > nowSec + 300 ||
+      payload.email_verified !== true ||
+      typeof payload.email !== 'string' ||
+      !APPROVED_OWNER_EMAILS.has(payload.email.toLowerCase())
     ) {
-      return { valid: false, reason: 'EXPIRED_OR_INVALID_ACTION' };
+      return { valid: false };
     }
-    if (
-      authSession.role !== 'owner' ||
-      decoded.role !== 'owner' ||
-      !VALID_ADMIN_ACCOUNT_KEYS.has(decoded.accountKey) ||
-      decoded.accountKey !== authSession.accountKey
-    ) {
-      return { valid: false, reason: 'ACCOUNT_OR_ROLE_MISMATCH' };
+
+    const certs = await getGooglePublicCerts();
+    const pem = certs[header.kid];
+    if (!pem) {
+      return { valid: false };
     }
-    const allowedRoles = SENSITIVE_ACTION_ROLES[decoded.action];
-    if (!allowedRoles || !allowedRoles.includes(decoded.role as ServerAuthRole)) {
-      return { valid: false, reason: 'FORBIDDEN_GRANT_ROLE' };
+
+    const verifier = crypto.createVerify('RSA-SHA256');
+    verifier.update(`${headerB64}.${payloadB64}`);
+    verifier.end();
+    const sigBuf = Buffer.from(sigB64, 'base64url');
+    const verified = verifier.verify(pem, sigBuf);
+    if (!verified) {
+      return { valid: false };
     }
-    if (authSession.scopeUid && decoded.scopeUid !== authSession.scopeUid) {
-      return { valid: false, reason: 'SCOPE_MISMATCH' };
-    }
-    if (consumeScope) {
-      const now = Date.now();
-      if (consumedActionGrants.size > 5000) {
-        for (const [k, expMs] of consumedActionGrants.entries()) {
-          if (expMs <= now) consumedActionGrants.delete(k);
-        }
-        if (consumedActionGrants.size > 5000) consumedActionGrants.clear();
-      }
-      const consumeKey = `${consumeScope}:${decoded.jti}`;
-      if (consumedActionGrants.has(consumeKey)) {
-        return { valid: false, reason: 'GRANT_ALREADY_CONSUMED' };
-      }
-      consumedActionGrants.set(consumeKey, decoded.exp);
-    }
-    return { valid: true, action: decoded.action };
+
+    return { valid: true, email: payload.email.toLowerCase(), uid: payload.sub };
   } catch {
-    return { valid: false, reason: 'GRANT_PARSE_ERROR' };
+    return { valid: false };
   }
 }
 
@@ -1044,504 +233,87 @@ function extractBearerToken(req: express.Request): string | undefined {
   return undefined;
 }
 
-export function requireServerAuth(req: express.Request, res: express.Response, next: express.NextFunction) {
-  const token = extractBearerToken(req);
-  const check = verifySignedSessionToken(token);
-  if (
-    !check.valid ||
-    check.role !== 'owner' ||
-    !check.accountKey ||
-    !VALID_ADMIN_ACCOUNT_KEYS.has(check.accountKey)
-  ) {
+function extractFirebaseTokenHeader(req: express.Request): string | undefined {
+  const raw = req.headers['x-firebase-id-token'];
+  if (typeof raw === 'string' && raw.trim().length > 0) {
+    return raw.trim();
+  }
+  return undefined;
+}
+
+async function resolveRequestAuth(
+  req: express.Request
+): Promise<{ valid: boolean; role?: string; exp?: number; email?: string }> {
+  const bearer = extractBearerToken(req);
+  const hmacCheck = verifySignedSessionToken(bearer);
+  if (hmacCheck.valid) {
+    return hmacCheck;
+  }
+
+  const fbHeader = extractFirebaseTokenHeader(req);
+  const candidateJwt = fbHeader || (bearer && bearer.split('.').length === 3 ? bearer : undefined);
+  if (candidateJwt) {
+    const fbCheck = await verifyFirebaseOwnerIdToken(candidateJwt);
+    if (fbCheck.valid) {
+      const requestedRole =
+        typeof req.headers['x-store-role'] === 'string' && VALID_ROLES.has(req.headers['x-store-role'])
+          ? req.headers['x-store-role']
+          : 'owner';
+      return {
+        valid: true,
+        role: requestedRole,
+        email: fbCheck.email
+      };
+    }
+  }
+
+  return { valid: false };
+}
+
+async function requireServerAuth(
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction
+) {
+  const check = await resolveRequestAuth(req);
+  if (!check.valid) {
     return res.status(401).json({
       success: false,
       errorCode: 'UNAUTHORIZED',
-      message: 'انتهت الجلسة أو بيانات المصادقة غير صالحة. يرجى تسجيل الدخول بأحد الحسابين الإداريين المعتمدين.'
+      message: 'انتهت الجلسة أو بيانات المصادقة غير صالحة. يرجى تسجيل الدخول.'
     });
   }
   (req as any).authSession = check;
   next();
 }
 
-export function requireServerRole(allowedRoles: readonly ServerAuthRole[]) {
-  return (req: express.Request, res: express.Response, next: express.NextFunction) => {
-    const sess = (req as any).authSession as VerifiedSessionInfo | undefined;
-    if (
-      !sess?.role ||
-      sess.role !== 'owner' ||
-      !sess.accountKey ||
-      !VALID_ADMIN_ACCOUNT_KEYS.has(sess.accountKey) ||
-      !allowedRoles.includes(sess.role)
-    ) {
-      return res.status(403).json({
-        success: false,
-        errorCode: 'FORBIDDEN_ROLE',
-        message: 'ليس لديك الصلاحية الكافية لتنفيذ هذه العملية على الخادم.'
-      });
-    }
-    next();
-  };
-}
-
-export function auditActiveLedgerPayload(tables: any): {
-  ok: boolean;
-  error?: string;
-  totalDebit?: number;
-  totalCredit?: number;
-  activeEntriesCount?: number;
-  totalEntriesCount?: number;
-} {
-  if (!tables || typeof tables !== 'object' || Array.isArray(tables)) {
-    return { ok: false, error: 'بنية الجداول غير صالحة.' };
-  }
-  const requiredArrays = ['customers', 'accounts', 'orders', 'payments', 'journalEntries'];
-  for (const key of requiredArrays) {
-    if (key in tables && !Array.isArray(tables[key])) {
-      return { ok: false, error: `الجدول ${key} يجب أن يكون مصفوفة صالحة.` };
-    }
-  }
-
-  const allEntries: any[] = Array.isArray(tables.journalEntries) ? tables.journalEntries : [];
-  const entriesById = new Map<number, any>();
-  for (const je of allEntries) {
-    if (je && je.id != null) {
-      entriesById.set(Number(je.id), je);
-    }
-  }
-
-  let totalDebit = 0;
-  let totalCredit = 0;
-  let activeEntriesCount = 0;
-
-  for (const je of allEntries) {
-    if (!je || typeof je !== 'object') {
-      return { ok: false, error: 'يوجد قيد يومية تالف غير صالح.' };
-    }
-    if (je.status === 'void' || je.status === 'reversed' || je.isReversed) continue;
-    if (je.sourceType === 'reversal' || je.reversesEntryId) {
-      const targetId = je.reversesEntryId ?? Number(je.sourceId);
-      const target = targetId ? entriesById.get(Number(targetId)) : undefined;
-      if (!target || target.status === 'void' || target.status === 'reversed' || target.isReversed) {
-        continue;
-      }
-    }
-
-    const lines = Array.isArray(je.lines) ? je.lines : [];
-    let d = 0;
-    let c = 0;
-    for (const line of lines) {
-      const amt = Number(line?.amount);
-      if (!Number.isFinite(amt) || amt < 0) {
-        return { ok: false, error: `مبلغ غير صالح في القيد #${je.entryNumber || je.id}` };
-      }
-      if (line?.side === 'debit') d += amt;
-      else if (line?.side === 'credit') c += amt;
-    }
-    if (Math.abs(d - c) > 0.01) {
-      return { ok: false, error: `قيد غير متوازن #${je.entryNumber || je.id} (مدين=${d} دائن=${c})` };
-    }
-    activeEntriesCount += 1;
-    totalDebit += d;
-    totalCredit += c;
-  }
-
-  if (Math.abs(totalDebit - totalCredit) > 0.01) {
-    return {
-      ok: false,
-      error: `عدم توازن دفتر الأستاذ العام (المدين=${totalDebit} والدائن=${totalCredit}).`,
-      totalDebit,
-      totalCredit,
-      activeEntriesCount,
-      totalEntriesCount: allEntries.length
-    };
-  }
-
-  return {
-    ok: true,
-    totalDebit: Math.round(totalDebit * 100) / 100,
-    totalCredit: Math.round(totalCredit * 100) / 100,
-    activeEntriesCount,
-    totalEntriesCount: allEntries.length
-  };
-}
-
-const SENSITIVE_ACTION_ROLES: Record<string, readonly ServerAuthRole[]> = {
-  purge_all: ['owner'],
-  import_backup: ['owner'],
-  restore_backup: ['owner'],
-  manual_snapshot: ['owner'],
-  close_fiscal_year: ['owner'],
-  lock_fiscal_period: ['owner'],
-  reopen_fiscal_period: ['owner'],
-  delete_customer: ['owner'],
-  manage_settings: ['owner']
-};
-
-export function createTopStoreApiApp(options?: {
-  dataDir?: string;
-  rateLimitMaxPerMinute?: number;
-  requestTimeoutMs?: number;
-  durableMirrorOverride?: DurableMirrorConfig | null;
-  firebaseIdTokenVerifier?: (idToken: string) => Promise<VerifiedFirebaseIdTokenPayload>;
-}) {
+export async function createTopStoreApiApp(options?: { skipFrontend?: boolean }): Promise<express.Express> {
   const app = express();
   app.set('trust proxy', 1);
-
-  const resolveFirebaseIdToken = (idToken: string) =>
-    options?.firebaseIdTokenVerifier
-      ? options.firebaseIdTokenVerifier(idToken)
-      : verifyFirebaseIdToken(idToken);
-
-  // Per-app server auth middleware supporting both signed HMAC session tokens AND stateless Vercel RS256 Firebase ID Token fallback
-  const requireAppServerAuth = async (
-    req: express.Request,
-    res: express.Response,
-    next: express.NextFunction
-  ) => {
-    const token = extractBearerToken(req);
-    if (!token || revokedTokens.has(token)) {
-      return res.status(401).json({
-        success: false,
-        errorCode: 'UNAUTHORIZED',
-        message: 'انتهت الجلسة أو بيانات المصادقة غير صالحة. يرجى تسجيل الدخول بأحد الحسابين الإداريين المعتمدين.'
-      });
-    }
-
-    const check = verifySignedSessionToken(token);
-    if (
-      check.valid &&
-      check.role === 'owner' &&
-      check.accountKey &&
-      VALID_ADMIN_ACCOUNT_KEYS.has(check.accountKey)
-    ) {
-      (req as any).authSession = check;
-      return next();
-    }
-
-    const rawFbIdToken =
-      typeof req.headers['x-firebase-id-token'] === 'string'
-        ? req.headers['x-firebase-id-token'].trim()
-        : '';
-    if (rawFbIdToken) {
-      try {
-        const verifiedToken = await resolveFirebaseIdToken(rawFbIdToken);
-        if (verifiedToken.emailVerified && verifiedToken.signInProvider !== 'anonymous') {
-          const matched = matchApprovedDirectAdminEmail(verifiedToken.email);
-          if (matched.ok && matched.accountKey && matched.displayName) {
-            (req as any).authSession = {
-              valid: true,
-              role: 'owner',
-              accountKey: matched.accountKey,
-              accountId: matched.accountKey,
-              accountName: matched.displayName,
-              scopeUid: verifiedToken.uid,
-              firebaseEmail: verifiedToken.email,
-              cloudDualVerified: true
-            } satisfies VerifiedSessionInfo;
-            return next();
-          }
-        }
-      } catch {
-        // Fall through to unified 401
-      }
-    }
-
-    return res.status(401).json({
-      success: false,
-      errorCode: 'UNAUTHORIZED',
-      message: 'انتهت الجلسة أو بيانات المصادقة غير صالحة. يرجى تسجيل الدخول بأحد الحسابين الإداريين المعتمدين.'
-    });
-  };
-
-  const serverBootTimeMs = Date.now();
-  const apiRateLimiter = new Map<string, { count: number; resetAt: number }>();
-  const RATE_LIMIT_MAX = Math.max(5, options?.rateLimitMaxPerMinute ?? 120);
-  const REQUEST_TIMEOUT_MS = Math.max(200, options?.requestTimeoutMs ?? 25_000);
-
-  const breakers = {
-    externalMirror: new ServerCircuitBreaker('external_mirror', 3, 30_000),
-    geminiAssistant: new ServerCircuitBreaker('gemini_assistant', 3, 30_000),
-    firebaseIdentity: new ServerCircuitBreaker('firebase_identity', 3, 30_000)
-  };
-
-  // Unified API rate limiting & request timeout guard (skips SSE long-lived /api/sync/stream)
-  app.use('/api', (req, res, next) => {
-    if (req.path === '/sync/stream') {
-      return next();
-    }
-
-    const clientIp = String(req.ip || req.socket?.remoteAddress || 'unknown');
-    const now = Date.now();
-    if (apiRateLimiter.size > 5000) {
-      for (const [k, v] of apiRateLimiter.entries()) {
-        if (v.resetAt <= now) apiRateLimiter.delete(k);
-      }
-    }
-    const bucket = apiRateLimiter.get(clientIp);
-    if (bucket && bucket.resetAt > now) {
-      if (bucket.count >= RATE_LIMIT_MAX) {
-        return res.status(429).json({
-          success: false,
-          errorCode: 'API_RATE_LIMIT_EXCEEDED',
-          message: 'تم تجاوز الحد المسموح للطلبات المتكررة. يرجى الانتظار دقيقة واحدة.'
-        });
-      }
-      bucket.count += 1;
-    } else {
-      apiRateLimiter.set(clientIp, { count: 1, resetAt: now + 60_000 });
-    }
-
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      if (!res.headersSent) {
-        timedOut = true;
-        res.status(504).json({
-          success: false,
-          errorCode: 'REQUEST_TIMEOUT',
-          message: 'انتهت مهلة معالجة الطلب على الخادم. يرجى المحاولة مرة أخرى.'
-        });
-      }
-    }, REQUEST_TIMEOUT_MS);
-    timer.unref?.();
-
-    res.on('finish', () => clearTimeout(timer));
-    res.on('close', () => clearTimeout(timer));
-    (req as any).isTimedOut = () => timedOut;
-    next();
-  });
-
   app.use(express.json({ limit: '50mb' }));
 
-  const DATA_DIR = options?.dataDir
-    ? path.resolve(options.dataDir)
-    : process.env.TOPSTORE_DATA_DIR
-    ? path.resolve(process.env.TOPSTORE_DATA_DIR)
-    : process.env.VERCEL
-    ? path.resolve('/tmp', 'topstore-data')
-    : resolveProjectFile('src/data/tables');
-  const SYNC_FILE = path.resolve(DATA_DIR, 'server_synced_data.json');
-  const BACKUP_FILE = resolveProjectFile('src/data/user_backup.json');
-  const DEVICES_FILE = path.resolve(DATA_DIR, 'connected_devices.json');
-  const SAFETY_SNAPSHOTS_DIR = path.resolve(DATA_DIR, 'safety_snapshots');
+  const projectDir = resolveProjectDir();
+  const READONLY_TABLES_DIR = path.resolve(projectDir, 'src/data/tables');
+  const WRITABLE_DATA_DIR = resolveWritableDataDir(projectDir);
+  const SYNC_FILE = path.resolve(WRITABLE_DATA_DIR, 'server_synced_data.json');
+  const SEED_SYNC_FILE = path.resolve(READONLY_TABLES_DIR, 'server_synced_data.json');
+  const BACKUP_FILE = path.resolve(projectDir, 'src/data/user_backup.json');
+  const DEVICES_FILE = path.resolve(WRITABLE_DATA_DIR, 'connected_devices.json');
 
-  for (const dirPath of [DATA_DIR, SAFETY_SNAPSHOTS_DIR]) {
-    if (!fs.existsSync(dirPath)) {
-      try {
-        fs.mkdirSync(dirPath, { recursive: true });
-      } catch (e) {
-        console.warn('Could not create directory', dirPath, e);
-      }
-    }
-  }
-
-  const resolveExternalMirrorConfig = (): DurableMirrorConfig | null => {
-    if (options?.durableMirrorOverride !== undefined) {
-      return options.durableMirrorOverride;
-    }
-    const kvUrl = stripBidiAndTrim(process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL);
-    const kvToken = stripBidiAndTrim(process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN);
-    if (kvUrl && kvToken && validateExternalMirrorUrl(kvUrl)) {
-      return {
-        mode: 'external_kv',
-        url: kvUrl.replace(/\/+$/, ''),
-        token: kvToken,
-        keyName: 'topstore:mirror:main_v1'
-      };
-    }
-    const httpUrl = stripBidiAndTrim(process.env.TOPSTORE_DURABLE_MIRROR_URL);
-    const httpToken = stripBidiAndTrim(process.env.TOPSTORE_DURABLE_MIRROR_TOKEN);
-    if (httpUrl && httpToken && validateExternalMirrorUrl(httpUrl)) {
-      return {
-        mode: 'external_http',
-        url: httpUrl.replace(/\/+$/, ''),
-        token: httpToken,
-        keyName: 'topstore_mirror_main_v1'
-      };
-    }
-    return null;
-  };
-
-  let lastExternalSyncOk: boolean | null = null;
-  let lastExternalSyncAtIso: string | null = null;
-  let lastAutoDiskSnapshotAtMs = 0;
-
-  const saveMirrorExternally = async (storeObj: any): Promise<boolean> => {
-    const cfg = resolveExternalMirrorConfig();
-    if (!cfg) return false;
-    const validUrl = validateExternalMirrorUrl(cfg.url, cfg.allowInsecureLocalForTests);
-    if (!validUrl || !breakers.externalMirror.canExecute()) {
-      return false;
-    }
-
-    const envelope = {
-      sha256: computeMirrorPayloadSha256(storeObj),
-      savedAtIso: new Date().toISOString(),
-      cloudRevision: Number(storeObj?.cloudRevision || 0),
-      data: storeObj
-    };
-    const serializedEnvelope = JSON.stringify(envelope);
-
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 5000);
-        try {
-          const endpoint =
-            cfg.mode === 'external_kv'
-              ? `${validUrl.toString().replace(/\/+$/, '')}/set/${encodeURIComponent(cfg.keyName)}`
-              : validUrl.toString();
-          const resp = await fetch(endpoint, {
-            method: cfg.mode === 'external_kv' ? 'POST' : 'PUT',
-            headers: {
-              Authorization: `Bearer ${cfg.token}`,
-              'Content-Type': 'application/json'
-            },
-            body: cfg.mode === 'external_kv' ? JSON.stringify({ value: serializedEnvelope }) : serializedEnvelope,
-            signal: controller.signal
-          });
-          if (!resp.ok) {
-            throw new Error(`HTTP ${resp.status}`);
-          }
-          breakers.externalMirror.recordSuccess();
-          lastExternalSyncOk = true;
-          lastExternalSyncAtIso = envelope.savedAtIso;
-          return true;
-        } finally {
-          clearTimeout(timeout);
-        }
-      } catch (err: any) {
-        if (attempt === 1) {
-          breakers.externalMirror.recordFailure(err?.message || 'External mirror write failed');
-          lastExternalSyncOk = false;
-          return false;
-        }
-        await new Promise((r) => setTimeout(r, 200));
-      }
-    }
-    return false;
-  };
-
-  const loadMirrorExternally = async (): Promise<{
-    data: any;
-    sha256: string;
-    savedAtIso: string;
-  } | null> => {
-    const cfg = resolveExternalMirrorConfig();
-    if (!cfg) return null;
-    const validUrl = validateExternalMirrorUrl(cfg.url, cfg.allowInsecureLocalForTests);
-    if (!validUrl || !breakers.externalMirror.canExecute()) {
-      return null;
-    }
-
-    try {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 5000);
-      try {
-        const endpoint =
-          cfg.mode === 'external_kv'
-            ? `${validUrl.toString().replace(/\/+$/, '')}/get/${encodeURIComponent(cfg.keyName)}`
-            : validUrl.toString();
-        const resp = await fetch(endpoint, {
-          method: 'GET',
-          headers: { Authorization: `Bearer ${cfg.token}` },
-          signal: controller.signal
-        });
-        if (!resp.ok) {
-          if (resp.status === 404) {
-            breakers.externalMirror.recordSuccess();
-            return null;
-          }
-          throw new Error(`HTTP ${resp.status}`);
-        }
-        const rawJson: any = await resp.json();
-        const envelopeStr = cfg.mode === 'external_kv' ? rawJson?.result : null;
-        const envelope =
-          typeof envelopeStr === 'string'
-            ? JSON.parse(envelopeStr)
-            : rawJson?.data
-            ? rawJson
-            : null;
-        if (!envelope?.data?.tables) {
-          return null;
-        }
-        const expectedHash = computeMirrorPayloadSha256(envelope.data);
-        if (envelope.sha256 && envelope.sha256 !== expectedHash) {
-          throw new Error('External mirror SHA-256 mismatch');
-        }
-        breakers.externalMirror.recordSuccess();
-        lastExternalSyncOk = true;
-        lastExternalSyncAtIso = envelope.savedAtIso || new Date().toISOString();
-        return {
-          data: envelope.data,
-          sha256: expectedHash,
-          savedAtIso: lastExternalSyncAtIso
-        };
-      } finally {
-        clearTimeout(timeout);
-      }
-    } catch (err: any) {
-      breakers.externalMirror.recordFailure(err?.message || 'External mirror read failed');
-      lastExternalSyncOk = false;
-      return null;
-    }
-  };
-
-  const saveSafetySnapshotToDisk = (snapshotObj: any, reason: string) => {
-    const safeReason =
-      String(reason || 'manual')
-        .replace(/[^a-zA-Z0-9_-]/g, '_')
-        .slice(0, 32) || 'manual';
-    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const filename = `safe_${stamp}_${safeReason}.json`;
-    const resolvedPath = path.resolve(SAFETY_SNAPSHOTS_DIR, filename);
-    if (!resolvedPath.startsWith(SAFETY_SNAPSHOTS_DIR + path.sep)) {
-      throw new Error('مسار غير صالح لحفظ النسخة الاحتياطية');
-    }
-    const sha256 = computeMirrorPayloadSha256(snapshotObj);
-    const payload = JSON.stringify(
-      {
-        savedAt: new Date().toISOString(),
-        reason: safeReason,
-        sha256,
-        cloudRevision: Number(snapshotObj?.cloudRevision || 0),
-        snapshot: snapshotObj
-      },
-      null,
-      2
-    );
-    fs.writeFileSync(resolvedPath, payload, 'utf-8');
-
-    // Keep last 20 snapshots cleanly
-    try {
-      const files = fs
-        .readdirSync(SAFETY_SNAPSHOTS_DIR)
-        .filter((f) => /^safe_[a-zA-Z0-9_.-]+\.json$/.test(f))
-        .sort()
-        .reverse();
-      for (const oldFile of files.slice(20)) {
-        const oldPath = path.resolve(SAFETY_SNAPSHOTS_DIR, oldFile);
-        if (oldPath.startsWith(SAFETY_SNAPSHOTS_DIR + path.sep)) {
-          fs.unlinkSync(oldPath);
-        }
-      }
-    } catch {
-      // ignore pruning error
-    }
-    return filename;
-  };
-
-  const BUNDLED_SYNC_FILE = resolveProjectFile('src/data/tables/server_synced_data.json');
   // Helper to load current local mirror store (used only as offline mirror fallback, never overrides Firestore)
   let serverStore: any = null;
   try {
     if (fs.existsSync(SYNC_FILE)) {
       serverStore = JSON.parse(fs.readFileSync(SYNC_FILE, 'utf-8'));
-    } else if (fs.existsSync(BUNDLED_SYNC_FILE)) {
-      serverStore = JSON.parse(fs.readFileSync(BUNDLED_SYNC_FILE, 'utf-8'));
-      fs.writeFileSync(SYNC_FILE, JSON.stringify(serverStore, null, 2), 'utf-8');
+    } else if (fs.existsSync(SEED_SYNC_FILE)) {
+      serverStore = JSON.parse(fs.readFileSync(SEED_SYNC_FILE, 'utf-8'));
     } else if (fs.existsSync(BACKUP_FILE)) {
       serverStore = JSON.parse(fs.readFileSync(BACKUP_FILE, 'utf-8'));
-      fs.writeFileSync(SYNC_FILE, JSON.stringify(serverStore, null, 2), 'utf-8');
+      try {
+        fs.writeFileSync(SYNC_FILE, JSON.stringify(serverStore, null, 2), 'utf-8');
+      } catch {
+        // ignore read-only deploy filesystem
+      }
     }
   } catch (err) {
     console.warn('Could not read existing sync file', err);
@@ -1557,43 +329,17 @@ export function createTopStoreApiApp(options?: {
     next();
   });
 
-  // Safe public policy descriptor (exposes zero secrets/identifiers/emails/names)
-  app.get('/api/auth/policy', (_req, res) => {
-    const { slots, duplicateIdentifier, missingSlots } = resolveConfiguredAdminAccounts();
-    const directPolicy = resolveApprovedDirectAdminEmails();
-    const saStatus = inspectFirebaseServiceAccountStatus();
-    const emailConfiguredCount = slots.filter((s) => Boolean(s.normalizedEmail)).length;
-    return res.json({
+  app.get('/api/health', (_req, res) => {
+    res.json({
       success: true,
-      accountMode: 'strict_two_admins',
-      cloudAuthMethod: saStatus.account ? 'custom_token' : 'firebase_client_auth',
-      customTokenDiagnostics: saStatus.reason,
-      firebaseProjectConfigured: Boolean(getFirebaseProjectId()),
-      sessionSecretConfigured: Boolean(process.env.SESSION_SECRET?.trim()),
-      directFirebaseAuthSupported: directPolicy.slots.length > 0 && !directPolicy.duplicateEmail,
-      directAdminSlotsCount: directPolicy.slots.length,
-      maxAccounts: 2,
-      selfRegistrationEnabled: false,
-      configuredCount: slots.length,
-      emailConfiguredCount,
-      ready: slots.length === 2 && !duplicateIdentifier,
-      duplicateIdentifier,
-      missingSlots
+      service: 'top-store-api',
+      approvedEmail: PRIMARY_OWNER_EMAIL,
+      timestamp: Date.now()
     });
   });
 
-  // Explicitly block any self-registration or 3rd-account creation endpoint
-  app.all(['/api/auth/register', '/api/auth/signup', '/api/users', '/api/users/*'], (_req, res) => {
-    return res.status(403).json({
-      success: false,
-      errorCode: 'TWO_ADMIN_LIMIT_ENFORCED',
-      message:
-        'التسجيل الذاتي وإنشاء حساب ثالث معطل نهائياً. النظام مخصص للحسابين الإداريين المعتمدين فقط.'
-    });
-  });
-
-  // Rate-limited Server Authentication Endpoint (strictly 2 equal full-admin accounts)
-  app.post('/api/auth/login', (req, res) => {
+  // Rate-limited Server Authentication Endpoint
+  app.post('/api/auth/login', async (req, res) => {
     const clientIp = String(req.ip || req.socket?.remoteAddress || 'unknown');
     const now = Date.now();
     const limitState = loginRateLimiter.get(clientIp);
@@ -1604,352 +350,50 @@ export function createTopStoreApiApp(options?: {
       });
     }
 
-    const body = req.body || {};
-    const rawIdentifier = String(body.identifier ?? body.username ?? body.email ?? '');
-    const rawPassword = String(body.password ?? '');
-
-    const verification = verifyAdminAccountCredentials(rawIdentifier, rawPassword);
-    if (!verification.ok || !verification.accountKey || !verification.identifier || !verification.displayName) {
-      if (verification.reason === 'UNCONFIGURED' || verification.reason === 'DUPLICATE_CONFIG') {
-        return res.status(503).json({
+    const { password, role, email } = req.body || {};
+    if (typeof email === 'string' && email.trim().length > 0) {
+      if (!APPROVED_OWNER_EMAILS.has(email.trim().toLowerCase())) {
+        return res.status(403).json({
           success: false,
-          errorCode:
-            verification.reason === 'DUPLICATE_CONFIG'
-              ? 'DUPLICATE_ADMIN_IDENTIFIERS'
-              : 'ADMIN_ACCOUNTS_NOT_CONFIGURED',
-          message:
-            verification.reason === 'DUPLICATE_CONFIG'
-              ? 'إعدادات الحسابين الإداريين غير صالحة (معرف مكرر). يرجى تزويد كل حساب بمعرف مستقل على الخادم.'
-              : 'لم يتم ضبط بيانات الحسابين الإداريين على الخادم بعد (TOPSTORE_ADMIN1_* و TOPSTORE_ADMIN2_*).'
+          message: `الدخول مقتصر حصراً على البريد المعتمد (${PRIMARY_OWNER_EMAIL})`
         });
       }
+    }
 
+    const verification = verifyAccessPassword(String(password || ''));
+    if (!verification.ok) {
       const nextCount = limitState && limitState.resetAt > now ? limitState.count + 1 : 1;
       loginRateLimiter.set(clientIp, { count: nextCount, resetAt: now + 10 * 60 * 1000 });
-      return res.status(401).json({
-        success: false,
-        errorCode: 'INVALID_CREDENTIALS',
-        message: 'معرّف الحساب أو كلمة المرور غير صحيحة.'
-      });
+      return res.status(401).json({ success: false, message: 'كلمة المرور غير صحيحة' });
     }
 
     loginRateLimiter.delete(clientIp);
-    const assignedRole: ServerAuthRole = 'owner';
-    const accountKey: AdminAccountKey = verification.accountKey;
-    const accountId = verification.identifier;
-    const accountName = verification.displayName;
-
-    const cloudAuth = resolveCloudAuthForAdmin(accountKey, accountName, verification.email);
-    const stableScopeDigest = crypto
-      .createHash('sha256')
-      .update(`${accountKey}::${normalizeAccountIdentifier(accountId)}`)
-      .digest('hex')
-      .slice(0, 12);
-    const sessionScopeUid = cloudAuth.firebaseUid || `srv_${accountKey}_${stableScopeDigest}`;
-    const session = issueSignedSessionToken({
-      accountKey,
-      accountId,
-      accountName,
-      scopeUid: sessionScopeUid
-    });
+    const assignedRole = typeof role === 'string' && VALID_ROLES.has(role) ? role : 'owner';
+    const session = issueSignedSessionToken(assignedRole);
+    const firebaseProof = deriveFirestoreProof();
 
     return res.json({
       success: true,
       token: session.token,
       role: assignedRole,
-      accountKey,
-      accountId,
-      accountName,
-      cloudAuthMode: cloudAuth.cloudAuthMode,
-      ...(cloudAuth.expectedEmail ? { expectedEmail: cloudAuth.expectedEmail } : {}),
-      firebaseProof: cloudAuth.firebaseProof,
-      firebaseCustomToken: cloudAuth.firebaseCustomToken,
-      firebaseUid: cloudAuth.firebaseUid,
+      approvedEmail: PRIMARY_OWNER_EMAIL,
+      firebaseProof,
       issuedAtMs: session.issuedAtMs,
       expiresAtMs: session.expiresAtMs,
       timestamp: now
     });
   });
 
-  // Direct 1-Step Firebase Login ("مثل أول": Google Sign-In or Firebase Email/Password verified cryptographically against approved admin emails)
-  app.post('/api/auth/firebase-direct', async (req, res) => {
-    const clientIp = String(req.ip || req.socket?.remoteAddress || 'unknown');
-    const now = Date.now();
-    const limitState = loginRateLimiter.get(clientIp);
-    if (limitState && limitState.resetAt > now && limitState.count >= 25) {
-      return res.status(429).json({
-        success: false,
-        message: 'تم تجاوز الحد الأقصى لمحاولات الدخول. يرجى المحاولة بعد دقائق.'
-      });
-    }
-
-    const idToken = typeof req.body?.idToken === 'string' ? req.body.idToken.trim() : '';
-    if (!idToken) {
-      return res.status(400).json({
-        success: false,
-        errorCode: 'MISSING_ID_TOKEN',
-        message: 'رمز التحقق من Firebase Auth (idToken) مطلوب.'
-      });
-    }
-
-    let verifiedToken: VerifiedFirebaseIdTokenPayload;
-    try {
-      verifiedToken = await resolveFirebaseIdToken(idToken);
-    } catch (err: any) {
-      const reason = String(err?.message || 'INVALID_ID_TOKEN');
-      const isUnverified = reason === 'EMAIL_NOT_VERIFIED';
-      return res.status(isUnverified ? 403 : 401).json({
-        success: false,
-        errorCode: isUnverified ? 'EMAIL_NOT_VERIFIED' : 'INVALID_FIREBASE_ID_TOKEN',
-        message: isUnverified
-          ? 'يجب تأكيد البريد الإلكتروني لحساب Firebase قبل المتابعة.'
-          : 'فشل التحقق التشفيري من جلسة Firebase Auth.'
-      });
-    }
-
-    if (!verifiedToken.emailVerified || verifiedToken.signInProvider === 'anonymous') {
-      return res.status(403).json({
-        success: false,
-        errorCode: 'EMAIL_NOT_VERIFIED',
-        message: 'يلزم حساب Firebase موثق بالبريد الإلكتروني أو Google (الدخول المجهول مرفوض).'
-      });
-    }
-
-    const match = matchApprovedDirectAdminEmail(verifiedToken.email);
-    if (!match.ok || !match.accountKey || !match.displayName) {
-      if (match.reason === 'DUPLICATE_CONFIG') {
-        return res.status(503).json({
-          success: false,
-          errorCode: 'DUPLICATE_ADMIN_IDENTIFIERS',
-          message: 'تعارض في إعدادات البريد الإلكتروني للحسابين الإداريين.'
-        });
-      }
-      if (match.reason === 'UNCONFIGURED') {
-        return res.status(503).json({
-          success: false,
-          errorCode: 'ADMIN_ACCOUNTS_NOT_CONFIGURED',
-          message: 'لم يتم العثور على بريد إداري معتمد في قواعد النظام أو متغيرات البيئة.'
-        });
-      }
-
-      const nextCount = limitState && limitState.resetAt > now ? limitState.count + 1 : 1;
-      loginRateLimiter.set(clientIp, { count: nextCount, resetAt: now + 10 * 60 * 1000 });
-      return res.status(403).json({
-        success: false,
-        errorCode: 'FIREBASE_EMAIL_NOT_AUTHORIZED',
-        message: `البريد الإلكتروني (${verifiedToken.email}) غير مصرح له بالدخول. الدخول محصور بالحسابات الإدارية المعتمدة في النظام.`
-      });
-    }
-
-    loginRateLimiter.delete(clientIp);
-    const session = issueSignedSessionToken({
-      accountKey: match.accountKey,
-      accountId: match.accountKey,
-      accountName: match.displayName,
-      scopeUid: verifiedToken.uid,
-      firebaseEmail: verifiedToken.email,
-      cloudDualVerified: true
-    });
-
-    return res.json({
-      success: true,
-      role: 'owner' as ServerAuthRole,
-      accountKey: match.accountKey,
-      accountId: match.accountKey,
-      accountName: match.displayName,
-      uid: verifiedToken.uid,
-      email: verifiedToken.email,
-      cloudDualVerified: true,
-      firebaseProof: crypto.randomBytes(32).toString('hex'),
-      token: session.token,
-      issuedAtMs: session.issuedAtMs,
-      expiresAtMs: session.expiresAtMs
-    });
-  });
-
-  // Dual Verification Step 2: Verify Firebase Client ID Token cryptographically & bind strictly to authenticated admin slot
-  app.post('/api/auth/firebase-verify', requireAppServerAuth, requireServerRole(['owner']), async (req, res) => {
-    const authSession = (req as any).authSession as VerifiedSessionInfo;
-    if (!authSession.accountKey || !authSession.accountId || !authSession.accountName) {
-      return res.status(401).json({ success: false, errorCode: 'UNAUTHORIZED' });
-    }
-
-    const idToken = typeof req.body?.idToken === 'string' ? req.body.idToken.trim() : '';
-    if (!idToken) {
-      return res.status(400).json({
-        success: false,
-        errorCode: 'MISSING_ID_TOKEN',
-        message: 'رمز التحقق من Firebase Auth (idToken) مطلوب.'
-      });
-    }
-
-    const { slots, duplicateIdentifier } = resolveConfiguredAdminAccounts();
-    if (duplicateIdentifier) {
-      return res.status(503).json({
-        success: false,
-        errorCode: 'DUPLICATE_ADMIN_IDENTIFIERS',
-        message: 'تعارض في إعدادات الحسابين الإداريين على الخادم.'
-      });
-    }
-
-    const slot = slots.find((s) => s.accountKey === authSession.accountKey);
-    if (!slot) {
-      return res.status(403).json({
-        success: false,
-        errorCode: 'ADMIN_SLOT_NOT_FOUND',
-        message: 'الحساب الإداري غير مهيأ على الخادم.'
-      });
-    }
-
-    if (!slot.normalizedEmail) {
-      return res.status(403).json({
-        success: false,
-        errorCode: 'ADMIN_EMAIL_NOT_CONFIGURED',
-        message:
-          'لم يتم ربط البريد الإلكتروني السحابي لهذا الحساب الإداري على الخادم. يرجى ضبط TOPSTORE_ADMIN1_EMAIL أو TOPSTORE_ADMIN2_EMAIL.'
-      });
-    }
-
-    let verifiedToken: VerifiedFirebaseIdTokenPayload;
-    try {
-      verifiedToken = options?.firebaseIdTokenVerifier
-        ? await options.firebaseIdTokenVerifier(idToken)
-        : await verifyFirebaseIdToken(idToken);
-    } catch (err: any) {
-      const reason = String(err?.message || 'INVALID_ID_TOKEN');
-      const isUnverified = reason === 'EMAIL_NOT_VERIFIED';
-      return res.status(isUnverified ? 403 : 401).json({
-        success: false,
-        errorCode: isUnverified ? 'EMAIL_NOT_VERIFIED' : 'INVALID_FIREBASE_ID_TOKEN',
-        message: isUnverified
-          ? 'يجب تأكيد البريد الإلكتروني لحساب Firebase قبل المتابعة.'
-          : 'فشل التحقق التشفيري من جلسة Firebase Auth.'
-      });
-    }
-
-    if (!verifiedToken.emailVerified || verifiedToken.signInProvider === 'anonymous') {
-      return res.status(403).json({
-        success: false,
-        errorCode: 'EMAIL_NOT_VERIFIED',
-        message: 'يلزم حساب Firebase موثق بالبريد الإلكتروني أو Google (الدخول المجهول مرفوض).'
-      });
-    }
-
-    // Strict slot-to-email binding: admin_1 can ONLY verify as Admin 1's email, admin_2 ONLY as Admin 2's email; any 3rd email is rejected.
-    if (!constantTimeStringMatch(verifiedToken.email, slot.normalizedEmail)) {
-      return res.status(403).json({
-        success: false,
-        errorCode: 'FIREBASE_EMAIL_MISMATCH',
-        message: 'البريد الإلكتروني لحساب Firebase لا يطابق البريد المعتمد لهذا الحساب الإداري.'
-      });
-    }
-
-    const upgraded = issueSignedSessionToken({
-      accountKey: authSession.accountKey,
-      accountId: authSession.accountId,
-      accountName: authSession.accountName,
-      scopeUid: verifiedToken.uid,
-      firebaseEmail: verifiedToken.email,
-      cloudDualVerified: true
-    });
-
-    return res.json({
-      success: true,
-      role: 'owner',
-      accountKey: authSession.accountKey,
-      accountId: authSession.accountId,
-      accountName: authSession.accountName,
-      uid: verifiedToken.uid,
-      email: verifiedToken.email,
-      cloudDualVerified: true,
-      firebaseProof: crypto.randomBytes(32).toString('hex'),
-      token: upgraded.token,
-      issuedAtMs: upgraded.issuedAtMs,
-      expiresAtMs: upgraded.expiresAtMs
-    });
-  });
-
-  app.post('/api/auth/firebase-token', requireAppServerAuth, (req, res) => {
-    const authSession = (req as any).authSession as VerifiedSessionInfo;
-    if (!authSession.accountKey || !authSession.accountName) {
-      return res.status(401).json({ success: false, errorCode: 'UNAUTHORIZED' });
-    }
-    const preferredUid = typeof req.body?.uid === 'string' ? req.body.uid.trim() : undefined;
-    const minted = mintFirebaseCustomToken(authSession.accountKey, authSession.accountName, preferredUid);
-    if (!minted) {
-      return res.status(404).json({
-        success: false,
-        errorCode: 'CUSTOM_TOKEN_UNCONFIGURED',
-        message: 'خدمة Firebase Custom Token غير مفعلة على الخادم.'
-      });
-    }
-    return res.json({
-      success: true,
-      role: 'owner',
-      accountKey: authSession.accountKey,
-      accountId: authSession.accountId,
-      accountName: authSession.accountName,
-      firebaseCustomToken: minted.customToken,
-      firebaseUid: minted.uid
-    });
-  });
-
-  app.post('/api/auth/verify', (req, res) => {
-    const token = extractBearerToken(req);
-    const check = verifySignedSessionToken(token);
-    if (!check.valid || check.role !== 'owner' || !check.accountKey) {
+  app.post('/api/auth/verify', async (req, res) => {
+    const check = await resolveRequestAuth(req);
+    if (!check.valid) {
       return res.status(401).json({ success: false });
     }
     return res.json({
       success: true,
       role: check.role,
-      accountKey: check.accountKey,
-      accountId: check.accountId,
-      accountName: check.accountName,
-      ...(check.firebaseEmail ? { email: check.firebaseEmail } : {}),
-      cloudDualVerified: Boolean(check.cloudDualVerified),
+      approvedEmail: PRIMARY_OWNER_EMAIL,
       expiresAtMs: check.exp
-    });
-  });
-
-  app.post('/api/auth/authorize-sensitive', requireAppServerAuth, (req, res) => {
-    const authSession = (req as any).authSession as VerifiedSessionInfo;
-    const action = typeof req.body?.action === 'string' ? req.body.action.trim() : '';
-    const allowedRoles = SENSITIVE_ACTION_ROLES[action];
-    if (!allowedRoles) {
-      return res.status(400).json({
-        success: false,
-        authorized: false,
-        errorCode: 'INVALID_ACTION',
-        message: 'نوع العملية الحساسة غير معرف.'
-      });
-    }
-    const authorized = authSession.role === 'owner' && Boolean(authSession.accountKey);
-    if (!authorized || !authSession.accountKey) {
-      return res.status(403).json({
-        success: false,
-        authorized: false,
-        errorCode: 'FORBIDDEN_ROLE',
-        message: 'ليس لديك الصلاحية الكافية لتنفيذ هذه العملية الحساسة.'
-      });
-    }
-    const grant = issueSensitiveActionGrant(
-      action,
-      'owner',
-      authSession.accountKey,
-      authSession.scopeUid
-    );
-    return res.json({
-      success: true,
-      authorized: true,
-      role: 'owner',
-      accountKey: authSession.accountKey,
-      accountId: authSession.accountId,
-      accountName: authSession.accountName,
-      scopeUid: authSession.scopeUid,
-      action,
-      grantToken: grant.grantToken,
-      expiresAtMs: grant.expiresAtMs
     });
   });
 
@@ -1973,79 +417,6 @@ export function createTopStoreApiApp(options?: {
     console.warn('Could not read connected_devices.json', e);
   }
 
-  const resolveScopedDeviceRecordKey = (
-    authSession: { role?: ServerAuthRole; accountKey?: AdminAccountKey; scopeUid?: string },
-    rawDeviceId: string
-  ) => {
-    const safeScope = String(authSession.scopeUid || `srv_${authSession.accountKey || 'owner'}`)
-      .replace(/[^a-zA-Z0-9_:\-]/g, '_')
-      .slice(0, 128);
-    const safeDeviceId = String(rawDeviceId || '')
-      .replace(/[^a-zA-Z0-9_\-]/g, '_')
-      .slice(0, 128);
-    return {
-      safeScope,
-      safeDeviceId,
-      scopedKey: `${safeScope}__${safeDeviceId}`
-    };
-  };
-
-  const recordScopedDeviceTelemetry = (
-    authSession: {
-      role?: ServerAuthRole;
-      accountKey?: AdminAccountKey;
-      accountName?: string;
-      scopeUid?: string;
-    },
-    deviceMeta: {
-      deviceId?: string;
-      deviceName?: string;
-      deviceType?: string;
-      browser?: string;
-      os?: string;
-    },
-    lastAction: 'pull' | 'push',
-    tables?: any
-  ) => {
-    try {
-      const rawDevId = typeof deviceMeta.deviceId === 'string' ? deviceMeta.deviceId.trim() : '';
-      if (!rawDevId) return;
-      const { safeScope, safeDeviceId, scopedKey } = resolveScopedDeviceRecordKey(authSession, rawDevId);
-      if (!safeDeviceId) return;
-
-      // Clean up legacy unscoped entry matching same deviceId only if it had no userId owner
-      if (deviceRecords[safeDeviceId] && !deviceRecords[safeDeviceId]?.userId) {
-        delete deviceRecords[safeDeviceId];
-      }
-
-      const prev = deviceRecords[scopedKey];
-      deviceRecords[scopedKey] = {
-        deviceId: safeDeviceId,
-        userId: safeScope,
-        ownerRole: 'owner',
-        ownerAccountKey: authSession.accountKey,
-        ownerAccountName: authSession.accountName,
-        deviceName: (deviceMeta.deviceName || prev?.deviceName || 'جهاز متصل').slice(0, 128),
-        deviceType: (deviceMeta.deviceType || prev?.deviceType || 'desktop').slice(0, 32),
-        browser: (deviceMeta.browser || prev?.browser || 'متصفح').slice(0, 128),
-        os: (deviceMeta.os || prev?.os || 'غير محدد').slice(0, 128),
-        lastSyncAt: new Date().toISOString(),
-        lastAction,
-        recordsCount: tables
-          ? {
-              customers: tables.customers?.length || 0,
-              orders: tables.orders?.length || 0,
-              expenses: tables.expenses?.length || 0,
-              journalEntries: tables.journalEntries?.length || 0
-            }
-          : undefined
-      };
-      fs.writeFileSync(DEVICES_FILE, JSON.stringify(deviceRecords, null, 2), 'utf-8');
-    } catch {
-      // Non-fatal telemetry: never abort pull or push on device telemetry write errors
-    }
-  };
-
   let serverRevision = Number(serverStore?.cloudRevision || Date.now());
   const sseClients = new Set<express.Response>();
 
@@ -2065,22 +436,25 @@ export function createTopStoreApiApp(options?: {
     }
   };
 
-  const heartbeatTimer = setInterval(() => {
-    for (const client of sseClients) {
-      try {
-        client.write(`: heartbeat ${Date.now()}\n\n`);
-      } catch {
-        sseClients.delete(client);
+  if (!options?.skipFrontend) {
+    const heartbeatTimer = setInterval(() => {
+      for (const client of sseClients) {
+        try {
+          client.write(`: heartbeat ${Date.now()}\n\n`);
+        } catch {
+          sseClients.delete(client);
+        }
       }
-    }
-  }, 15000);
-  heartbeatTimer.unref?.();
+    }, 15000);
+    heartbeatTimer.unref?.();
+  }
 
   // Authenticated SSE Stream endpoint (accepts Bearer or short-lived query token from EventSource)
-  app.get('/api/sync/stream', (req, res) => {
+  app.get('/api/sync/stream', async (req, res) => {
     const token = extractBearerToken(req) || (typeof req.query.token === 'string' ? req.query.token : undefined);
-    const check = verifySignedSessionToken(token);
-    if (!check.valid) {
+    const hmacCheck = verifySignedSessionToken(token);
+    const fbCheck = !hmacCheck.valid ? await verifyFirebaseOwnerIdToken(token) : { valid: false };
+    if (!hmacCheck.valid && !fbCheck.valid) {
       return res.status(401).json({ success: false, errorCode: 'UNAUTHORIZED' });
     }
 
@@ -2099,42 +473,10 @@ export function createTopStoreApiApp(options?: {
   });
 
   // Pull local mirror data (authenticated, strictly secondary offline mirror to Cloud Firestore)
-  app.get('/api/sync/pull', requireAppServerAuth, requireServerRole(['owner']), async (req, res) => {
+  app.get('/api/sync/pull', requireServerAuth, (req, res) => {
     try {
-      const authSession = (req as any).authSession as VerifiedSessionInfo;
-      let syncFileStat: fs.Stats | null = null;
-      let localCandidate: any = serverStore;
       if (fs.existsSync(SYNC_FILE)) {
-        localCandidate = JSON.parse(fs.readFileSync(SYNC_FILE, 'utf-8'));
-        syncFileStat = fs.statSync(SYNC_FILE);
-      } else if (fs.existsSync(BUNDLED_SYNC_FILE)) {
-        localCandidate = JSON.parse(fs.readFileSync(BUNDLED_SYNC_FILE, 'utf-8'));
-        syncFileStat = fs.statSync(BUNDLED_SYNC_FILE);
-      }
-
-      const externalCfg = resolveExternalMirrorConfig();
-      const externalMirror = externalCfg ? await loadMirrorExternally() : null;
-      const localRev = Number(localCandidate?.cloudRevision || 0);
-      const extRev = Number(externalMirror?.data?.cloudRevision || 0);
-
-      let chosenUpdatedIso = syncFileStat ? syncFileStat.mtime.toISOString() : null;
-      let chosenAgeHours: number | null = syncFileStat
-        ? Number(((Date.now() - syncFileStat.mtimeMs) / (1000 * 60 * 60)).toFixed(2))
-        : null;
-
-      if (externalMirror?.data && extRev >= localRev && extRev > 0) {
-        serverStore = externalMirror.data;
-        serverRevision = Math.max(serverRevision, extRev);
-        chosenUpdatedIso = externalMirror.savedAtIso || chosenUpdatedIso;
-        const extMs = chosenUpdatedIso ? new Date(chosenUpdatedIso).getTime() : NaN;
-        if (!isNaN(extMs)) {
-          chosenAgeHours = Number(((Date.now() - extMs) / (1000 * 60 * 60)).toFixed(2));
-        }
-        try {
-          fs.writeFileSync(SYNC_FILE, JSON.stringify(serverStore, null, 2), 'utf-8');
-        } catch {}
-      } else if (localCandidate) {
-        serverStore = localCandidate;
+        serverStore = JSON.parse(fs.readFileSync(SYNC_FILE, 'utf-8'));
       }
 
       const deviceId = typeof req.query.deviceId === 'string' ? req.query.deviceId.slice(0, 128) : '';
@@ -2144,357 +486,107 @@ export function createTopStoreApiApp(options?: {
       const os = typeof req.query.os === 'string' ? req.query.os.slice(0, 128) : '';
 
       if (deviceId) {
-        recordScopedDeviceTelemetry(
-          authSession,
-          { deviceId, deviceName, deviceType, browser, os },
-          'pull',
-          serverStore?.tables
-        );
+        deviceRecords[deviceId] = {
+          deviceId,
+          deviceName: deviceName || deviceRecords[deviceId]?.deviceName || 'جهاز متصل',
+          deviceType: deviceType || deviceRecords[deviceId]?.deviceType || 'desktop',
+          browser: browser || deviceRecords[deviceId]?.browser || 'متصفح',
+          os: os || deviceRecords[deviceId]?.os || 'غير محدد',
+          lastSyncAt: new Date().toISOString(),
+          lastAction: 'pull',
+          recordsCount: serverStore?.tables
+            ? {
+                customers: serverStore.tables.customers?.length || 0,
+                orders: serverStore.tables.orders?.length || 0,
+                expenses: serverStore.tables.expenses?.length || 0,
+                journalEntries: serverStore.tables.journalEntries?.length || 0
+              }
+            : undefined
+        };
+        try {
+          fs.writeFileSync(DEVICES_FILE, JSON.stringify(deviceRecords, null, 2), 'utf-8');
+        } catch {
+          // ignore
+        }
       }
-
-      const tableEntries = serverStore?.tables && typeof serverStore.tables === 'object'
-        ? Object.entries(serverStore.tables)
-        : [];
-      const tableCount = tableEntries.length;
-      const recordsCount = tableEntries.reduce(
-        (sum, [, arr]) => sum + (Array.isArray(arr) ? arr.length : 0),
-        0
-      );
-      const isVercelWithoutExternal = Boolean(process.env.VERCEL && !externalCfg);
-      const durabilityMode = externalCfg
-        ? externalCfg.mode
-        : process.env.VERCEL
-        ? 'ephemeral_tmp'
-        : 'persistent_disk';
-      const isPotentiallyStale = isVercelWithoutExternal || chosenAgeHours === null || chosenAgeHours > 6;
-      const staleWarningAr = isVercelWithoutExternal
-        ? 'تنبيه مهم: الخادم يعمل في بيئة سحابية مؤقتة (Vercel) دون ربط مخزن مرآة خارجي — قد تفقد التعديلات المحلية بعد إعادة تشغيل الخادم.'
-        : chosenAgeHours !== null && chosenAgeHours > 6
-        ? `تنبيه مرآة الخادم: آخر تحديث لمرآة الخادم كان منذ ${chosenAgeHours} ساعة وقد تكون أقدم من Cloud Firestore.`
-        : null;
 
       res.json({
         success: true,
         data: serverStore,
         revision: Number(serverStore?.cloudRevision || serverRevision),
-        timestamp: Date.now(),
-        mirrorMeta: {
-          isComplete: tableCount >= 37,
-          tableCount,
-          recordsCount,
-          sha256: serverStore ? computeMirrorPayloadSha256(serverStore) : null,
-          updatedAtIso: chosenUpdatedIso,
-          ageHours: chosenAgeHours,
-          isEphemeralHost: isVercelWithoutExternal,
-          durabilityMode,
-          externalConfigured: Boolean(externalCfg),
-          externalSyncOk: lastExternalSyncOk,
-          isPotentiallyStale,
-          staleWarningAr
-        }
+        timestamp: Date.now()
       });
-    } catch {
-      res.status(500).json({
-        success: false,
-        errorCode: 'SYNC_PULL_FAILED',
-        message: 'تعذر قراءة بيانات مرآة الخادم بأمان.'
-      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
     }
   });
 
-  // Mirror confirmed Cloud Firestore state downward to local server store (equal full access for both admins)
-  app.post(
-    '/api/sync/push',
-    requireAppServerAuth,
-    requireServerRole(['owner']),
-    async (req, res) => {
-      try {
-        const authSession = (req as any).authSession as VerifiedSessionInfo;
-        const { data, device, cloudRevision, forceMirror, actionGrant } = req.body || {};
+  // Mirror confirmed Cloud Firestore state downward to local server store (authenticated)
+  app.post('/api/sync/push', requireServerAuth, (req, res) => {
+    try {
+      const authSession = (req as any).authSession;
+      if (authSession?.role === 'viewer') {
+        return res.status(403).json({ success: false, message: 'صلاحية العرض فقط لا تسمح بالتعديل' });
+      }
 
-        let externalSynced = false;
-        if (data && data.tables) {
-          const auditResult = auditActiveLedgerPayload(data.tables);
-          if (!auditResult.ok) {
-            return res.status(400).json({
-              success: false,
-              errorCode: 'INVALID_LEDGER_PAYLOAD',
-              message: auditResult.error || 'فشل التحقق المحاسبي لبيانات المزامنة.'
-            });
-          }
-
-          const existingHasRecords =
-            (serverStore?.tables?.customers?.length || 0) > 0 ||
-            (serverStore?.tables?.orders?.length || 0) > 0 ||
-            (serverStore?.tables?.journalEntries?.length || 0) > 0;
-          const incomingIsEmpty =
-            (data.tables.customers?.length || 0) === 0 &&
-            (data.tables.orders?.length || 0) === 0 &&
-            (data.tables.journalEntries?.length || 0) === 0;
-
-          const isDestructiveMirrorOp = Boolean(forceMirror) || (existingHasRecords && incomingIsEmpty);
-          if (isDestructiveMirrorOp && authSession.role !== 'owner') {
-            return res.status(403).json({
-              success: false,
-              errorCode: 'OWNER_ONLY_OPERATION',
-              message: 'عملية الاستبدال الكامل أو التصفير محصورة بصلاحية المالك فقط.'
-            });
-          }
-
-          if (isDestructiveMirrorOp) {
-            const headerGrant =
-              typeof req.headers['x-sensitive-grant'] === 'string'
-                ? req.headers['x-sensitive-grant']
-                : undefined;
-            const grantToken = typeof actionGrant === 'string' ? actionGrant : headerGrant;
-            const allowedGrantActions =
-              existingHasRecords && incomingIsEmpty
-                ? (['purge_all'] as const)
-                : (['import_backup', 'restore_backup', 'purge_all'] as const);
-            const grantCheck = verifySensitiveActionGrant(grantToken, allowedGrantActions, authSession, 'push');
-            if (!grantCheck.valid) {
-              return res.status(403).json({
-                success: false,
-                errorCode: 'SENSITIVE_GRANT_REQUIRED',
-                message: 'يتطلب الاستبدال الكامل أو التصفير تفويضاً خادمياً صالحاً من الخادم.'
-              });
-            }
-          }
-
-          const incomingRev = Number(cloudRevision || data.cloudRevision || Date.now());
-          const existingRev = Number(serverStore?.cloudRevision || 0);
-          // Never allow an older mirror to overwrite a newer confirmed cloudRevision unless authorized owner forceMirror
-          if (!existingRev || incomingRev >= existingRev || (Boolean(forceMirror) && authSession.role === 'owner')) {
-            const nowMs = Date.now();
-            if (existingHasRecords && (incomingIsEmpty || Boolean(forceMirror)) && serverStore) {
-              saveSafetySnapshotToDisk(serverStore, incomingIsEmpty ? 'pre_purge' : 'pre_force_mirror');
-              lastAutoDiskSnapshotAtMs = nowMs;
-            } else if (
-              existingHasRecords &&
-              serverStore &&
-              incomingRev > existingRev &&
-              nowMs - lastAutoDiskSnapshotAtMs >= 5 * 60 * 1000
-            ) {
-              saveSafetySnapshotToDisk(serverStore, 'auto_pre_advance');
-              lastAutoDiskSnapshotAtMs = nowMs;
-            }
-            serverStore = { ...data, cloudRevision: incomingRev };
-            serverRevision = incomingRev;
+      const { data, device, cloudRevision } = req.body || {};
+      if (data && data.tables) {
+        const incomingRev = Number(cloudRevision || data.cloudRevision || Date.now());
+        const existingRev = Number(serverStore?.cloudRevision || 0);
+        // Never allow an older mirror to overwrite a newer confirmed cloudRevision
+        if (!existingRev || incomingRev >= existingRev || req.body?.forceMirror) {
+          serverStore = { ...data, cloudRevision: incomingRev };
+          serverRevision = incomingRev;
+          try {
             fs.writeFileSync(SYNC_FILE, JSON.stringify(serverStore, null, 2), 'utf-8');
-            externalSynced = await saveMirrorExternally(serverStore);
+          } catch {
+            // ignore on read-only FS
           }
         }
-
-        if (device && device.deviceId) {
-          recordScopedDeviceTelemetry(authSession, device, 'push', data?.tables);
-        }
-
-        broadcastSyncUpdate(device?.deviceId);
-
-        res.json({
-          success: true,
-          revision: serverRevision,
-          externalSynced,
-          sha256: serverStore ? computeMirrorPayloadSha256(serverStore) : null,
-          timestamp: Date.now()
-        });
-      } catch {
-        res.status(500).json({
-          success: false,
-          errorCode: 'SYNC_PUSH_FAILED',
-          message: 'تعذر حفظ بيانات المزامنة على الخادم.'
-        });
       }
-    }
-  );
 
-  // Isolated Dry-Run Backup Integrity Verification (zero mutation to active serverStore)
-  app.post('/api/backup/verify', requireAppServerAuth, requireServerRole(['owner']), (req, res) => {
-    try {
-      const { snapshot, expectedSha256 } = req.body || {};
-      if (!snapshot || !snapshot.tables || typeof snapshot.tables !== 'object') {
-        return res.status(400).json({
-          success: false,
-          ok: false,
-          message: 'بنية النسخة الاحتياطية غير صالحة للفحص.'
-        });
-      }
-      const actualSha256 = computeMirrorPayloadSha256(snapshot);
-      const sha256Matched =
-        typeof expectedSha256 === 'string' && expectedSha256.trim()
-          ? actualSha256 === expectedSha256.trim()
-          : null;
-      const auditResult = auditActiveLedgerPayload(snapshot.tables);
-      const tableCount = Object.keys(snapshot.tables).length;
-      const recordsCount = Object.values(snapshot.tables).reduce<number>(
-        (sum, v) => sum + (Array.isArray(v) ? v.length : 0),
-        0
-      );
-      const ok = Boolean(auditResult.ok) && (sha256Matched === null || sha256Matched) && tableCount >= 37;
-      return res.json({
-        success: true,
-        ok,
-        sha256: actualSha256,
-        sha256Matched,
-        tableCount,
-        recordsCount,
-        totalDebit: auditResult.totalDebit ?? 0,
-        totalCredit: auditResult.totalCredit ?? 0,
-        activeEntriesCount: auditResult.activeEntriesCount ?? 0,
-        totalEntriesCount: auditResult.totalEntriesCount ?? 0,
-        ...(auditResult.error ? { message: auditResult.error } : {})
-      });
-    } catch {
-      return res.status(500).json({
-        success: false,
-        ok: false,
-        message: 'تعذر إتمام فحص النسخة الاحتياطية المعزول.'
-      });
-    }
-  });
-
-  // Live Server Health & Hardening Diagnostics Endpoint
-  app.get('/api/system/health', requireAppServerAuth, requireServerRole(['owner']), (_req, res) => {
-    try {
-      const externalCfg = resolveExternalMirrorConfig();
-      const snapshotsCount = fs
-        .readdirSync(SAFETY_SNAPSHOTS_DIR)
-        .filter((f) => /^safe_[a-zA-Z0-9_.-]+\.json$/.test(f)).length;
-      const isEphemeralHost = Boolean(process.env.VERCEL && !externalCfg);
-      const durabilityMode = externalCfg
-        ? externalCfg.mode
-        : process.env.VERCEL
-        ? 'ephemeral_tmp'
-        : 'persistent_disk';
-      return res.json({
-        success: true,
-        status: 'healthy',
-        uptimeSec: Math.round((Date.now() - serverBootTimeMs) / 1000),
-        serverRevision,
-        durabilityMode,
-        externalMirrorConfigured: Boolean(externalCfg),
-        externalSyncOk: lastExternalSyncOk,
-        lastExternalSyncAtIso,
-        isEphemeralHost,
-        snapshotsCount,
-        rateLimitWindowMax: RATE_LIMIT_MAX,
-        activeRateBuckets: apiRateLimiter.size,
-        breakers: {
-          externalMirror: breakers.externalMirror.getStatus(),
-          geminiAssistant: breakers.geminiAssistant.getStatus(),
-          firebaseIdentity: breakers.firebaseIdentity.getStatus()
-        },
-        serverTimeIso: new Date().toISOString()
-      });
-    } catch {
-      return res.status(500).json({
-        success: false,
-        errorCode: 'HEALTH_CHECK_FAILED',
-        message: 'تعذر قراءة حالة الخادم.'
-      });
-    }
-  });
-
-  // Server-side recoverable safety snapshots (owner-only + server sensitive-action grant + strictly path-confined)
-  app.post('/api/backup/snapshot', requireAppServerAuth, requireServerRole(['owner']), (req, res) => {
-    try {
-      const authSession = (req as any).authSession as VerifiedSessionInfo;
-      const { snapshot, reason, actionGrant } = req.body || {};
-      const headerGrant =
-        typeof req.headers['x-sensitive-grant'] === 'string' ? req.headers['x-sensitive-grant'] : undefined;
-      const grantToken = typeof actionGrant === 'string' ? actionGrant : headerGrant;
-      const grantCheck = verifySensitiveActionGrant(
-        grantToken,
-        ['purge_all', 'import_backup', 'restore_backup', 'manual_snapshot'],
-        authSession,
-        'snapshot'
-      );
-      if (!grantCheck.valid) {
-        return res.status(403).json({
-          success: false,
-          errorCode: 'SENSITIVE_GRANT_REQUIRED',
-          message: 'حفظ نقطة الأمان الخادمية يتطلب تفويضاً موقعاً من الخادم.'
-        });
-      }
-      if (!snapshot || !snapshot.tables) {
-        return res.status(400).json({ success: false, message: 'بيانات النسخة الاحتياطية غير مكتملة.' });
-      }
-      const auditResult = auditActiveLedgerPayload(snapshot.tables);
-      if (!auditResult.ok) {
-        return res.status(400).json({
-          success: false,
-          message: auditResult.error || 'بيانات النسخة غير متوازنة محاسبياً.'
-        });
-      }
-      const filename = saveSafetySnapshotToDisk(snapshot, String(reason || 'manual'));
-      return res.json({ success: true, filename, savedAt: new Date().toISOString() });
-    } catch (err: any) {
-      return res.status(500).json({ success: false, message: err?.message || 'فشل حفظ نقطة الأمان' });
-    }
-  });
-
-  app.get('/api/backup/snapshots', requireAppServerAuth, requireServerRole(['owner']), (_req, res) => {
-    try {
-      const files = fs
-        .readdirSync(SAFETY_SNAPSHOTS_DIR)
-        .filter((f) => /^safe_[a-zA-Z0-9_.-]+\.json$/.test(f))
-        .sort()
-        .reverse()
-        .slice(0, 20);
-      const snapshots = files.map((filename) => {
-        const fullPath = path.resolve(SAFETY_SNAPSHOTS_DIR, filename);
-        const stat = fs.statSync(fullPath);
-        return {
-          filename,
-          sizeBytes: stat.size,
-          modifiedAt: stat.mtime.toISOString()
+      if (device && device.deviceId) {
+        deviceRecords[device.deviceId] = {
+          ...device,
+          lastSyncAt: new Date().toISOString(),
+          lastAction: 'push',
+          recordsCount: data?.tables
+            ? {
+                customers: data.tables.customers?.length || 0,
+                orders: data.tables.orders?.length || 0,
+                expenses: data.tables.expenses?.length || 0,
+                journalEntries: data.tables.journalEntries?.length || 0
+              }
+            : undefined
         };
-      });
-      return res.json({ success: true, snapshots });
-    } catch (err: any) {
-      return res.status(500).json({ success: false, message: err?.message || 'تعذر قراءة نقاط الأمان' });
-    }
-  });
-
-  app.get('/api/backup/snapshots/:filename', requireAppServerAuth, requireServerRole(['owner']), (req, res) => {
-    try {
-      const filename = String(req.params.filename || '');
-      if (!/^safe_[a-zA-Z0-9_.-]+\.json$/.test(filename)) {
-        return res.status(400).json({ success: false, message: 'اسم ملف غير صالح.' });
-      }
-      const resolvedPath = path.resolve(SAFETY_SNAPSHOTS_DIR, filename);
-      if (!resolvedPath.startsWith(SAFETY_SNAPSHOTS_DIR + path.sep)) {
-        return res.status(400).json({ success: false, message: 'مسار ملف غير مسموح.' });
-      }
-      if (!fs.existsSync(resolvedPath)) {
-        return res.status(404).json({ success: false, message: 'نقطة الأمان غير موجودة.' });
-      }
-      const raw = JSON.parse(fs.readFileSync(resolvedPath, 'utf-8'));
-      return res.json({ success: true, data: raw });
-    } catch (err: any) {
-      return res.status(500).json({ success: false, message: err?.message || 'تعذر قراءة نقطة الأمان' });
-    }
-  });
-
-  // Telemetry endpoint: list connected syncing devices strictly scoped to authenticated user's own session scope
-  app.get('/api/sync/devices', requireAppServerAuth, requireServerRole(['owner']), (req, res) => {
-    try {
-      const authSession = (req as any).authSession as VerifiedSessionInfo;
-      const callerScope = String(authSession.scopeUid || `srv_${authSession.accountKey || 'owner'}`)
-        .replace(/[^a-zA-Z0-9_:\-]/g, '_')
-        .slice(0, 128);
-      if (fs.existsSync(DEVICES_FILE)) {
         try {
-          deviceRecords = JSON.parse(fs.readFileSync(DEVICES_FILE, 'utf-8'));
+          fs.writeFileSync(DEVICES_FILE, JSON.stringify(deviceRecords, null, 2), 'utf-8');
         } catch {
-          // keep in-memory records on read error
+          // ignore
         }
       }
-      const list = Object.values(deviceRecords)
-        .filter((rec: any) => rec && typeof rec === 'object' && rec.userId === callerScope)
-        .sort((a: any, b: any) => {
-          return new Date(b.lastSyncAt).getTime() - new Date(a.lastSyncAt).getTime();
-        });
+
+      broadcastSyncUpdate(device?.deviceId);
+
+      res.json({
+        success: true,
+        revision: serverRevision,
+        timestamp: Date.now()
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // Telemetry endpoint: list connected syncing devices (authenticated)
+  app.get('/api/sync/devices', requireServerAuth, (_req, res) => {
+    try {
+      if (fs.existsSync(DEVICES_FILE)) {
+        deviceRecords = JSON.parse(fs.readFileSync(DEVICES_FILE, 'utf-8'));
+      }
+      const list = Object.values(deviceRecords).sort((a: any, b: any) => {
+        return new Date(b.lastSyncAt).getTime() - new Date(a.lastSyncAt).getTime();
+      });
       res.json({
         success: true,
         devices: list,
@@ -2505,26 +597,14 @@ export function createTopStoreApiApp(options?: {
     }
   });
 
-  // Server-Side Smart Assistant Endpoint (equal full access for both admin accounts)
-  app.post(
-    '/api/assistant/chat',
-    requireAppServerAuth,
-    requireServerRole(['owner']),
-    async (req, res) => {
+  // Server-Side Smart Assistant Endpoint (authenticated)
+  app.post('/api/assistant/chat', requireServerAuth, async (req, res) => {
     const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey || apiKey.trim() === '') {
       return res.status(503).json({
         success: false,
         errorCode: 'MISSING_API_KEY',
         message: 'مفتاح Gemini API غير مضبوط في إعدادات الخادم (Settings > Secrets).'
-      });
-    }
-
-    if (!breakers.geminiAssistant.canExecute()) {
-      return res.status(503).json({
-        success: false,
-        errorCode: 'ASSISTANT_CIRCUIT_OPEN',
-        message: 'خدمة المساعد الذكي في حالة تهدئة مؤقتة بسبب تعذر الاتصال المتكرر. حاول بعد 30 ثانية.'
       });
     }
 
@@ -2650,8 +730,6 @@ ${JSON.stringify(queryDetails || {})}`;
         }
       });
 
-      breakers.geminiAssistant.recordSuccess();
-
       const rawText = response.text || '';
       let parsed: any = null;
       try {
@@ -2701,83 +779,53 @@ ${JSON.stringify(queryDetails || {})}`;
         err?.status === 403 ||
         err?.status === 401;
 
-      if (!isAuthErr) {
-        breakers.geminiAssistant.recordFailure(msg);
-      }
       console.error('[Assistant API Error]', msg);
       return res.status(isAuthErr ? 403 : 500).json({
         success: false,
         errorCode: isAuthErr ? 'API_KEY_INVALID' : 'AI_EXECUTION_ERROR',
         message: isAuthErr
           ? 'تعذر التحقق من مفتاح Gemini API. يرجى التأكد من المفتاح في Settings > Secrets.'
-          : 'تعذر إتمام طلب التحليل الذكي حالياً، يرجى المحاولة لاحقاً.'
+          : msg
       });
     }
   });
 
-  // Centralized safe error handler (prevents leaking stack traces or internal file paths)
-  app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
-    if (res.headersSent) return;
-    if (err?.type === 'entity.parse.failed') {
-      return res.status(400).json({
-        success: false,
-        errorCode: 'INVALID_JSON_BODY',
-        message: 'تنسيق بيانات الطلب غير صالح.'
+  if (!options?.skipFrontend) {
+    const isProd = process.env.NODE_ENV === 'production';
+    if (!isProd) {
+      const vitePkg = 'vite';
+      const { createServer: createViteServer } = await import(/* @vite-ignore */ vitePkg);
+      const vite = await createViteServer({
+        server: {
+          middlewareMode: true,
+          host: '0.0.0.0',
+          port: 3000,
+          hmr: false,
+          watch: null
+        },
+        appType: 'spa'
+      });
+      app.use(vite.middlewares);
+    } else {
+      app.use(express.static(path.resolve(projectDir, 'dist')));
+      app.get('*', (_req, res) => {
+        res.sendFile(path.resolve(projectDir, 'dist/index.html'));
       });
     }
-    return res.status(500).json({
-      success: false,
-      errorCode: 'INTERNAL_SERVER_ERROR',
-      message: 'حدث خطأ غير متوقع في الخادم وتم التعامل معه بأمان.'
-    });
-  });
+  }
 
   return app;
 }
 
-async function startServer() {
-  const PORT = 3000;
+export async function startServer() {
+  const PORT = Number(process.env.PORT || 3000);
   const HOST = '0.0.0.0';
-  const app = createTopStoreApiApp();
-
-  // Vite middleware in dev or static files in production
-  const isProd = process.env.NODE_ENV === 'production';
-  if (!isProd && !process.env.VERCEL) {
-    const vitePkgName = 'vite';
-    const { createServer: createViteServer } = await import(/* @vite-ignore */ vitePkgName);
-    const vite = await createViteServer({
-      server: {
-        middlewareMode: true,
-        host: HOST,
-        port: PORT,
-        hmr: false,
-        watch: null
-      },
-      appType: 'spa'
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distDir = resolveProjectFile('dist');
-    app.use(express.static(distDir));
-    app.get('*', (req, res) => {
-      res.sendFile(path.resolve(distDir, 'index.html'));
-    });
-  }
-
-  app.listen(PORT, HOST, () => {
+  const app = await createTopStoreApiApp({ skipFrontend: false });
+  return app.listen(PORT, HOST, () => {
     console.log(`Top Store server running on http://${HOST}:${PORT}`);
   });
 }
 
-const isMainModule = (() => {
-  try {
-    return Boolean(process.argv[1]) && path.resolve(process.argv[1]) === path.resolve(SERVER_FILENAME);
-  } catch {
-    return false;
-  }
-})();
-
-if (isMainModule && process.env.TOPSTORE_SKIP_AUTOSTART !== '1' && !process.env.VERCEL) {
-  startServer();
+if (!process.env.VERCEL && process.env.TOPSTORE_SKIP_AUTOSTART !== '1') {
+  void startServer();
 }
-

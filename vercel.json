@@ -1,7 +1,7 @@
 {
   "functions": {
     "api/[...path].ts": {
-      "includeFiles": "{firebase-applet-config.json,firestore.rules,src/data/tables/server_synced_data.json}"
+      "includeFiles": "src/data/**"
     }
   },
   "rewrites": [
