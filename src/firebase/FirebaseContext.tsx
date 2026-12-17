@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   GoogleAuthProvider,
   User,
@@ -16,31 +16,53 @@ import {
   getDoc,
   getDocFromServer,
   getDocs,
+  limit,
   onSnapshot,
+  orderBy,
   query,
   runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
   where,
-  writeBatch,
-  orderBy,
-  limit
+  writeBatch
 } from 'firebase/firestore';
 import { auth, db, testFirestoreConnection, FirestoreConnectionCheckResult } from './config';
-import { handleFirestoreError, OperationType } from './errors';
+import {
+  classifyQuotaKind,
+  FIRESTORE_QUOTA_ERROR_MESSAGE_AR,
+  getQuotaErrorMessageAr,
+  handleFirestoreError,
+  isFirestoreOfflineOrUnreachableError,
+  isQuotaExceededError,
+  OperationType
+} from './errors';
 import { getOrCreateCurrentDevice, DeviceSyncRecord } from '../utils/deviceTracker';
 import {
   APPROVED_OWNER_EMAIL,
-  isApprovedOwnerEmail,
-  getAuthSession,
   clearAuthSession,
+  getAdminAccountFallbackLabel,
+  getAuthSession,
+  isApprovedOwnerEmail,
   updateFirebaseIdToken
 } from '../utils/authSession';
 import { computeSha256Hex } from '../services/StoreSyncEngine';
-import { SyncAuthRole } from '../types';
+import {
+  recordConnectionFailure,
+  recordDeltaSavings,
+  recordFailedFirestoreRead,
+  recordFailedFirestoreWrite,
+  recordFirebaseAuthCall,
+  recordFirestoreDelete,
+  recordRealtimeSnapshotEvent,
+  recordSuccessfulFirestoreRead,
+  recordSuccessfulFirestoreWrite
+} from '../utils/firestoreMetrics';
+import { executeTransientReadWithBackoff } from '../utils/firestoreResilience';
+import { AdminAccountKey, CloudDbStatus, StoreDeltaOp, SyncAuthRole } from '../types';
 
 const CHUNK_CHAR_SIZE = 250_000; // ~250k chars safely below 650k rule & 1 MiB doc limit
+const QUOTA_COOLDOWN_MS = 15 * 60 * 1000;
 
 export interface CloudChunkInfo {
   storageMode: 'chunked_v2' | 'inline_v1';
@@ -58,6 +80,9 @@ export interface CloudStoreLoadResult {
   parsedData?: any;
   notModified?: boolean;
   revision: number;
+  baseCheckpointRev?: number;
+  deltaSeq?: number;
+  incrementalDeltaOps?: StoreDeltaOp[];
   activeVersionId?: string;
   checksum?: string;
   originDeviceId?: string;
@@ -67,11 +92,22 @@ export interface CloudStoreLoadResult {
 
 export interface CloudSaveResult {
   ok: boolean;
-  status: 'synced' | 'conflict' | 'offline' | 'error';
+  status: 'synced' | 'conflict' | 'offline' | 'quota_exceeded' | 'error';
   revision?: number;
+  baseCheckpointRev?: number;
   activeVersionId?: string;
   checksum?: string;
   chunkCount?: number;
+  remoteRevision?: number;
+  errorMessage?: string;
+}
+
+export interface CloudDeltaSaveResult {
+  ok: boolean;
+  status: 'synced' | 'needs_checkpoint' | 'conflict' | 'quota_exceeded' | 'offline' | 'error';
+  revision?: number;
+  baseCheckpointRev?: number;
+  deltaSeq?: number;
   remoteRevision?: number;
   errorMessage?: string;
 }
@@ -96,6 +132,20 @@ export interface CloudSaveOptions {
   expectedBaseRevision?: number;
   tombstonesCount?: number;
   pendingConflictsCount?: number;
+  ignoreQuotaCooldown?: boolean;
+}
+
+export interface CloudDeltaSaveOptions {
+  expectedBaseRevision?: number;
+  baseCheckpointRev?: number;
+  ignoreQuotaCooldown?: boolean;
+}
+
+export interface CloudKnownCache {
+  revision?: number;
+  checksum?: string;
+  baseCheckpointRev?: number;
+  deltaSeq?: number;
 }
 
 export interface CloudManifestEvent {
@@ -109,8 +159,11 @@ export interface CloudManifestEvent {
 
 interface FirebaseContextType {
   currentUser: User | null;
+  firebaseAuthenticated: boolean;
   sessionAuthorized: boolean;
   sessionRole: SyncAuthRole | null;
+  sessionAccountKey: AdminAccountKey | null;
+  sessionAccountName: string | null;
   loading: boolean;
   isSyncing: boolean;
   lastCloudSyncAt: string | null;
@@ -119,14 +172,17 @@ interface FirebaseContextType {
   firebaseRealtimeStatus: 'connected' | 'disconnected' | 'idle';
   authError: string | null;
   cloudError: string | null;
+  quotaExceeded: boolean;
+  cloudDbStatus: CloudDbStatus;
   anonymousProviderDisabled: boolean;
+  resetQuotaCooldown: (force?: boolean) => void;
   connectCloudWithPasswordSession: (
     firebaseProof?: string,
     role?: SyncAuthRole,
     passwordForEmailAuth?: string
   ) => Promise<boolean>;
   signInWithGoogleOwner: () => Promise<{ ok: boolean; errorMessage?: string }>;
-  logout: () => Promise<void>;
+  logout: (options?: { revokeCloudSession?: boolean }) => Promise<void>;
   testConnectionNow: () => Promise<FirestoreConnectionCheckResult>;
   saveStoreToCloud: (
     stateJson: string,
@@ -135,7 +191,14 @@ interface FirebaseContextType {
     originDeviceId?: string,
     options?: CloudSaveOptions
   ) => Promise<CloudSaveResult>;
-  loadStoreFromCloud: (knownCache?: { revision?: number; checksum?: string }) => Promise<CloudStoreLoadResult | null>;
+  saveStoreDeltaToCloud: (
+    opsJson: string,
+    opsCount: number,
+    summary?: string,
+    originDeviceId?: string,
+    options?: CloudDeltaSaveOptions
+  ) => Promise<CloudDeltaSaveResult>;
+  loadStoreFromCloud: (knownCache?: CloudKnownCache) => Promise<CloudStoreLoadResult | null>;
   subscribeToCloudStore: (onRemoteManifest: (manifest: CloudManifestEvent) => void) => () => void;
   getConnectedCloudDevices: () => Promise<DeviceSyncRecord[]>;
   getRecentCloudAuditLogs: () => Promise<CloudAuditEntry[]>;
@@ -154,8 +217,11 @@ interface FirebaseContextType {
 
 const FirebaseContext = createContext<FirebaseContextType>({
   currentUser: null,
+  firebaseAuthenticated: false,
   sessionAuthorized: false,
   sessionRole: null,
+  sessionAccountKey: null,
+  sessionAccountName: null,
   loading: true,
   isSyncing: false,
   lastCloudSyncAt: null,
@@ -164,12 +230,16 @@ const FirebaseContext = createContext<FirebaseContextType>({
   firebaseRealtimeStatus: 'idle',
   authError: null,
   cloudError: null,
+  quotaExceeded: false,
+  cloudDbStatus: 'available',
   anonymousProviderDisabled: false,
+  resetQuotaCooldown: () => {},
   connectCloudWithPasswordSession: async () => false,
   signInWithGoogleOwner: async () => ({ ok: false }),
   logout: async () => {},
   testConnectionNow: async () => ({ ok: false, online: false, latencyMs: 0, message: '' }),
   saveStoreToCloud: async () => ({ ok: false, status: 'error' }),
+  saveStoreDeltaToCloud: async () => ({ ok: false, status: 'error' }),
   loadStoreFromCloud: async () => null,
   subscribeToCloudStore: () => () => {},
   getConnectedCloudDevices: async () => [],
@@ -219,6 +289,8 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [firebaseRealtimeStatus, setFirebaseRealtimeStatus] = useState<'connected' | 'disconnected' | 'idle'>('idle');
   const [authError, setAuthError] = useState<string | null>(null);
   const [cloudError, setCloudError] = useState<string | null>(null);
+  const [quotaExceeded, setQuotaExceeded] = useState(false);
+  const [cloudDbStatus, setCloudDbStatus] = useState<CloudDbStatus>('available');
   const [anonymousProviderDisabled, setAnonymousProviderDisabled] = useState(false);
   const activeOpRef = useRef(0);
   const isLoggingOutRef = useRef(false);
@@ -227,6 +299,60 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const recoveryPromiseRef = useRef<Promise<boolean> | null>(null);
   const lastRecoveryAttemptRef = useRef(0);
   const lastSessionKeepaliveRef = useRef(0);
+  const quotaCooldownUntilRef = useRef(0);
+
+  const firebaseAuthenticated = Boolean(
+    currentUser &&
+      !currentUser.isAnonymous &&
+      isApprovedOwnerEmail(currentUser.email) &&
+      currentUser.emailVerified
+  );
+
+  const sessionAccountKey: AdminAccountKey | null = useMemo(() => {
+    const mem = getAuthSession();
+    if (mem?.accountKey) return mem.accountKey;
+    if (currentUser?.email) {
+      const lower = currentUser.email.trim().toLowerCase();
+      if (lower === APPROVED_OWNER_EMAIL) return 'admin_1';
+      if (isApprovedOwnerEmail(lower)) return 'admin_2';
+    }
+    return sessionAuthorized ? 'admin_1' : null;
+  }, [currentUser?.email, sessionAuthorized]);
+
+  const sessionAccountName: string | null = useMemo(() => {
+    const mem = getAuthSession();
+    if (mem?.accountName) return mem.accountName;
+    if (currentUser?.email && isApprovedOwnerEmail(currentUser.email)) {
+      return `مالك المتجر (${currentUser.email.trim().toLowerCase()})`;
+    }
+    return sessionAccountKey ? getAdminAccountFallbackLabel(sessionAccountKey) : null;
+  }, [currentUser?.email, sessionAccountKey]);
+
+  const resetQuotaCooldown = useCallback((force?: boolean) => {
+    if (force || Date.now() >= quotaCooldownUntilRef.current) {
+      quotaCooldownUntilRef.current = 0;
+      setQuotaExceeded(false);
+      setCloudDbStatus((prev) =>
+        prev === 'read_quota_exceeded' || prev === 'write_quota_exceeded' ? 'available' : prev
+      );
+      setCloudError(null);
+    }
+  }, []);
+
+  const markQuotaBlocked = useCallback((err: unknown, fnName: string) => {
+    const kind = classifyQuotaKind(err);
+    const msg = getQuotaErrorMessageAr(kind);
+    quotaCooldownUntilRef.current = Date.now() + QUOTA_COOLDOWN_MS;
+    setQuotaExceeded(true);
+    setCloudDbStatus(kind === 'read' ? 'read_quota_exceeded' : 'write_quota_exceeded');
+    setCloudError(msg);
+    recordConnectionFailure(fnName, 'resource-exhausted', msg, {
+      isQuota: true,
+      quotaKind: kind,
+      fnName
+    });
+    return msg;
+  }, []);
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
@@ -292,7 +418,6 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
       try {
         if (options?.isNewUser) {
-          // Brand-new anonymous user: single-round-trip create directly
           try {
             await setDoc(sessionRef, buildFullSessionDoc());
           } catch {
@@ -300,7 +425,6 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             await setDoc(sessionRef, buildFullSessionDoc());
           }
         } else {
-          // Existing user: single-round-trip update directly (fallback create/replace only if missing/mismatched)
           try {
             await updateDoc(sessionRef, {
               role,
@@ -321,26 +445,34 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         }
 
         if (isLoggingOutRef.current) return false;
+        recordSuccessfulFirestoreWrite(1, 512, 'registerVerifiedCloudSession');
         lastSessionKeepaliveRef.current = Date.now();
         setCurrentUser(user);
         setSessionAuthorized(true);
         setSessionRole(role);
         setAuthError(null);
+        setCloudDbStatus('available');
         return true;
       } catch (err: any) {
         if (!isLoggingOutRef.current) {
           setSessionAuthorized(false);
-          const msg = err?.message || 'فشل تسجيل تفويض الجلسة في Cloud Firestore';
-          setAuthError(msg);
+          if (isQuotaExceededError(err)) {
+            const qMsg = markQuotaBlocked(err, 'registerVerifiedCloudSession');
+            setAuthError(qMsg);
+          } else {
+            const msg = err?.message || 'فشل تسجيل تفويض الجلسة في Cloud Firestore';
+            setAuthError(msg);
+          }
         }
         return false;
       }
     },
-    []
+    [markQuotaBlocked]
   );
 
   const signInWithGoogleOwner = useCallback(async (): Promise<{ ok: boolean; errorMessage?: string }> => {
     setAuthError(null);
+    recordFirebaseAuthCall();
     const provider = new GoogleAuthProvider();
     provider.setCustomParameters({
       login_hint: APPROVED_OWNER_EMAIL,
@@ -496,6 +628,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
       if (!user && passwordForEmailAuth) {
         try {
+          recordFirebaseAuthCall();
           const emailCred = await signInWithEmailAndPassword(auth, APPROVED_OWNER_EMAIL, passwordForEmailAuth);
           user = emailCred.user;
           isNewUser =
@@ -538,16 +671,18 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     [registerVerifiedCloudSession, signInWithGoogleOwner]
   );
 
-  const logout = useCallback(async () => {
+  const logout = useCallback(async (options?: { revokeCloudSession?: boolean }) => {
     if (logoutPromiseRef.current) {
       return await logoutPromiseRef.current;
     }
+
+    const revokeCloud = options?.revokeCloudSession === true;
 
     const op = (async () => {
       isLoggingOutRef.current = true;
 
       // 1. Tear down all active Firestore onSnapshot listeners BEFORE revoking store_sessions/{uid}
-      //    so Firestore never fires PERMISSION_DENIED onto a live listener during sign-out.
+      //    so Firestore never fires PERMISSION_DENIED onto a live listener during sign-out/lock.
       const unsubs: Array<() => void> = Array.from(activeUnsubsRef.current.values());
       activeUnsubsRef.current.clear();
       for (const unsub of unsubs) {
@@ -568,18 +703,20 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       await new Promise((resolve) => setTimeout(resolve, 80));
 
       try {
-        const user = auth.currentUser;
-        if (user) {
-          try {
-            await updateDoc(doc(db, 'store_sessions', user.uid), {
-              revoked: true,
-              updatedAt: serverTimestamp()
-            });
-          } catch {
-            // ignore if offline or already removed
+        if (revokeCloud) {
+          const user = auth.currentUser;
+          if (user) {
+            try {
+              await updateDoc(doc(db, 'store_sessions', user.uid), {
+                revoked: true,
+                updatedAt: serverTimestamp()
+              });
+            } catch {
+              // ignore if offline or already removed
+            }
           }
+          await signOut(auth);
         }
-        await signOut(auth);
       } catch (error) {
         console.error('Sign-Out failed:', error);
       } finally {
@@ -593,19 +730,34 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   }, []);
 
   const testConnectionNow = useCallback(async () => {
-    return await testFirestoreConnection();
+    const res = await testFirestoreConnection();
+    if (res.ok) {
+      setCloudDbStatus('available');
+      setQuotaExceeded(false);
+    } else if (!res.online) {
+      setCloudDbStatus('offline');
+    } else if (res.message.includes('الحصة') || res.message.toLowerCase().includes('quota')) {
+      setCloudDbStatus('write_quota_exceeded');
+      setQuotaExceeded(true);
+    }
+    return res;
   }, []);
 
   const cleanupOldVersionedShards = useCallback(async (versionId: string, chunkCount: number) => {
     if (!/^v_[0-9]+$/.test(versionId) || chunkCount <= 0) return;
     try {
+      let deleted = 0;
       for (let start = 0; start < chunkCount; start += 10) {
         const batch = writeBatch(db);
         const end = Math.min(start + 10, chunkCount);
         for (let i = start; i < end; i++) {
           batch.delete(doc(db, 'store_shards', `main_backup_${versionId}_c_${i}`));
+          deleted++;
         }
         await batch.commit();
+      }
+      if (deleted > 0) {
+        recordFirestoreDelete(deleted, 'cleanupOldVersionedShards');
       }
     } catch {
       // Best-effort cleanup only
@@ -630,10 +782,19 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
 
       if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        setCloudDbStatus('offline');
         return {
           ok: false,
           status: 'offline',
           errorMessage: 'لا يوجد اتصال بالإنترنت — تم حفظ التغييرات محلياً بانتظار المزامنة.'
+        };
+      }
+
+      if (!options?.ignoreQuotaCooldown && Date.now() < quotaCooldownUntilRef.current) {
+        return {
+          ok: false,
+          status: 'quota_exceeded',
+          errorMessage: FIRESTORE_QUOTA_ERROR_MESSAGE_AR
         };
       }
 
@@ -663,23 +824,31 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         let currentManifestSnap;
         try {
           currentManifestSnap = await getDocFromServer(stateRef);
+          recordSuccessfulFirestoreRead(1, 2048, 'saveStoreToCloud');
         } catch (readErr: any) {
           if (isLoggingOutRef.current) {
             return { ok: false, status: 'error', errorMessage: 'تم تسجيل الخروج.' };
           }
+          if (isQuotaExceededError(readErr)) {
+            return { ok: false, status: 'quota_exceeded', errorMessage: markQuotaBlocked(readErr, 'saveStoreToCloud') };
+          }
           if (isPermissionDeniedError(readErr) && (await tryRecoverCloudSession())) {
             try {
               currentManifestSnap = await getDocFromServer(stateRef);
+              recordSuccessfulFirestoreRead(1, 2048, 'saveStoreToCloud');
             } catch (retryErr: any) {
               const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr);
+              recordFailedFirestoreRead(retryMsg, 'saveStoreToCloud');
               handleFirestoreError(retryErr, OperationType.GET, statePath);
               return { ok: false, status: 'error', errorMessage: retryMsg };
             }
           } else {
             const msg = readErr instanceof Error ? readErr.message : String(readErr);
-            if (msg.includes('offline') || msg.includes('Failed to get document')) {
+            if (isFirestoreOfflineOrUnreachableError(readErr)) {
+              setCloudDbStatus('offline');
               return { ok: false, status: 'offline', errorMessage: 'تعذر الوصول إلى خادم Cloud Firestore.' };
             }
+            recordFailedFirestoreRead(msg, 'saveStoreToCloud');
             handleFirestoreError(readErr, OperationType.GET, statePath);
             return { ok: false, status: 'error', errorMessage: msg };
           }
@@ -716,6 +885,8 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             chunkCount: 0,
             totalChars: 0,
             revision: 0,
+            baseCheckpointRev: 0,
+            deltaSeq: 0,
             originDeviceId: deviceId,
             deviceId,
             dataJson: '',
@@ -723,6 +894,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp()
           });
+          recordSuccessfulFirestoreWrite(1, 512, 'saveStoreToCloud_bootstrap');
         }
 
         // Stage ALL immutable versioned shards BEFORE updating manifest (zero partial reads!)
@@ -730,8 +902,10 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         for (let start = 0; start < chunks.length; start += SHARD_BATCH_SIZE) {
           const batch = writeBatch(db);
           const end = Math.min(start + SHARD_BATCH_SIZE, chunks.length);
+          let batchBytes = 0;
           for (let i = start; i < end; i++) {
             const shardId = `main_backup_${newVersionId}_c_${i}`;
+            batchBytes += chunks[i].length;
             batch.set(doc(db, 'store_shards', shardId), {
               id: shardId,
               stateId: 'main_backup',
@@ -747,6 +921,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             });
           }
           await batch.commit();
+          recordSuccessfulFirestoreWrite(end - start, batchBytes, 'saveStoreToCloud_shards');
         }
 
         const deviceRef = doc(db, 'connected_devices', deviceId);
@@ -787,6 +962,8 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               totalChars,
               revision: newRevision,
               baseRevision: txRemoteRev,
+              baseCheckpointRev: newRevision,
+              deltaSeq: 0,
               checksum,
               originDeviceId: deviceId,
               deviceId,
@@ -851,6 +1028,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               createdAt: serverTimestamp()
             });
           });
+          recordSuccessfulFirestoreWrite(3, 2048, 'saveStoreToCloud_tx');
         } catch (txErr: any) {
           const msg = txErr instanceof Error ? txErr.message : String(txErr);
           if (msg.startsWith('VERSION_CONFLICT:')) {
@@ -878,6 +1056,9 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           }, 8000);
         }
 
+        setQuotaExceeded(false);
+        quotaCooldownUntilRef.current = 0;
+        setCloudDbStatus('available');
         setCloudRevision(newRevision);
         setLastCloudSyncAt(new Date().toLocaleTimeString('ar-YE'));
         setChunkInfo({
@@ -895,20 +1076,30 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           ok: true,
           status: 'synced',
           revision: newRevision,
+          baseCheckpointRev: newRevision,
           activeVersionId: newVersionId,
           checksum,
           chunkCount: chunks.length
         };
       } catch (err: any) {
+        if (isQuotaExceededError(err)) {
+          return {
+            ok: false,
+            status: 'quota_exceeded',
+            errorMessage: markQuotaBlocked(err, 'saveStoreToCloud')
+          };
+        }
         const msg = err instanceof Error ? err.message : String(err);
         const isOffline =
-          msg.includes('offline') ||
-          msg.includes('network') ||
+          isFirestoreOfflineOrUnreachableError(err) ||
           (typeof navigator !== 'undefined' && navigator.onLine === false);
         setCloudError(msg);
+        recordFailedFirestoreWrite(msg, 'saveStoreToCloud');
         if (isOffline) {
+          setCloudDbStatus('offline');
           return { ok: false, status: 'offline', errorMessage: 'انقطع الاتصال بالإنترنت أثناء الحفظ السحابي.' };
         }
+        setCloudDbStatus('error');
         try {
           handleFirestoreError(err, OperationType.WRITE, statePath);
         } catch (handled: any) {
@@ -921,13 +1112,259 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         }
       }
     },
-    [currentUser, sessionAuthorized, cleanupOldVersionedShards]
+    [currentUser, sessionAuthorized, cleanupOldVersionedShards, markQuotaBlocked, tryRecoverCloudSession]
+  );
+
+  const saveStoreDeltaToCloud = useCallback(
+    async (
+      opsJson: string,
+      opsCount: number,
+      summary: string = 'مزامنة تفاضلية',
+      originDeviceId?: string,
+      options?: CloudDeltaSaveOptions
+    ): Promise<CloudDeltaSaveResult> => {
+      const activeUser = auth.currentUser || currentUser;
+      if (!activeUser || !sessionAuthorized) {
+        return {
+          ok: false,
+          status: 'error',
+          errorMessage: 'الجلسة السحابية غير مفوضة. يرجى تسجيل الدخول.'
+        };
+      }
+
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        setCloudDbStatus('offline');
+        return {
+          ok: false,
+          status: 'offline',
+          errorMessage: 'لا يوجد اتصال بالإنترنت — العمليات محفوظة محلياً.'
+        };
+      }
+
+      if (!options?.ignoreQuotaCooldown && Date.now() < quotaCooldownUntilRef.current) {
+        return {
+          ok: false,
+          status: 'quota_exceeded',
+          errorMessage: FIRESTORE_QUOTA_ERROR_MESSAGE_AR
+        };
+      }
+
+      if (!opsJson || opsJson.length > 600_000 || opsCount <= 0 || opsCount > 100) {
+        return { ok: false, status: 'needs_checkpoint' };
+      }
+
+      setIsSyncing(true);
+      setCloudError(null);
+      const currentDev = getOrCreateCurrentDevice();
+      const deviceId = sanitizeDocId(originDeviceId || currentDev.deviceId);
+      const stateRef = doc(db, 'store_state', 'main_backup');
+
+      try {
+        const checksum = await computeSha256Hex(opsJson);
+        let stateSnap;
+        try {
+          stateSnap = await getDocFromServer(stateRef);
+          recordSuccessfulFirestoreRead(1, 2048, 'saveStoreDeltaToCloud');
+        } catch (readErr: any) {
+          if (isQuotaExceededError(readErr)) {
+            return {
+              ok: false,
+              status: 'quota_exceeded',
+              errorMessage: markQuotaBlocked(readErr, 'saveStoreDeltaToCloud')
+            };
+          }
+          if (isPermissionDeniedError(readErr) && (await tryRecoverCloudSession())) {
+            stateSnap = await getDocFromServer(stateRef);
+            recordSuccessfulFirestoreRead(1, 2048, 'saveStoreDeltaToCloud');
+          } else {
+            throw readErr;
+          }
+        }
+
+        if (!stateSnap.exists()) {
+          return { ok: false, status: 'needs_checkpoint' };
+        }
+
+        const remoteData = stateSnap.data();
+        const currentRemoteRev = Number(remoteData.revision || 0);
+        const remoteCheckpointRev = Number(remoteData.baseCheckpointRev || 0);
+        const currentDeltaSeq = Number(remoteData.deltaSeq || 0);
+
+        if (remoteCheckpointRev <= 0 || currentDeltaSeq >= 20) {
+          return { ok: false, status: 'needs_checkpoint' };
+        }
+
+        if (options?.baseCheckpointRev && remoteCheckpointRev !== options.baseCheckpointRev) {
+          return { ok: false, status: 'conflict', remoteRevision: currentRemoteRev };
+        }
+
+        if (options?.expectedBaseRevision !== undefined && currentRemoteRev !== options.expectedBaseRevision) {
+          return { ok: false, status: 'conflict', remoteRevision: currentRemoteRev };
+        }
+
+        let committedRevision = 0;
+        let committedCheckpointRev = remoteCheckpointRev;
+        let committedDeltaSeq = 0;
+
+        await runTransaction(db, async (tx) => {
+          const txSnap = await tx.get(stateRef);
+          if (!txSnap.exists()) {
+            throw new Error('NEEDS_CHECKPOINT');
+          }
+          const txData = txSnap.data();
+          const txRev = Number(txData.revision || 0);
+          const txCheckpointRev = Number(txData.baseCheckpointRev || 0);
+          const txDeltaSeq = Number(txData.deltaSeq || 0);
+
+          if (txCheckpointRev <= 0 || txDeltaSeq >= 20) {
+            throw new Error('NEEDS_CHECKPOINT');
+          }
+          if (options?.expectedBaseRevision !== undefined && txRev !== options.expectedBaseRevision) {
+            throw new Error(`VERSION_CONFLICT:${txRev}`);
+          }
+
+          const nextDeltaSeq = txDeltaSeq + 1;
+          const nextRev = Math.max(Date.now(), txRev + 1);
+          const deltaId = sanitizeDocId(`main_backup_cp_${txCheckpointRev}_d_${nextDeltaSeq}`);
+          const deltaRef = doc(db, 'store_deltas', deltaId);
+
+          tx.set(deltaRef, {
+            id: deltaId,
+            userId: activeUser.uid,
+            deviceId,
+            baseCheckpointRev: txCheckpointRev,
+            deltaSeq: nextDeltaSeq,
+            revision: nextRev,
+            payloadJson: opsJson,
+            checksum,
+            opsCount,
+            summary: summary.slice(0, 500),
+            createdAt: serverTimestamp()
+          });
+
+          tx.update(stateRef, {
+            revision: nextRev,
+            baseRevision: txRev,
+            baseCheckpointRev: txCheckpointRev,
+            deltaSeq: nextDeltaSeq,
+            originDeviceId: deviceId,
+            deviceId,
+            summary: summary.slice(0, 500),
+            updatedAt: serverTimestamp()
+          });
+
+          committedRevision = nextRev;
+          committedCheckpointRev = txCheckpointRev;
+          committedDeltaSeq = nextDeltaSeq;
+        });
+
+        const approxBytes = Math.max(1024, opsJson.length + 512);
+        recordSuccessfulFirestoreWrite(2, approxBytes, 'saveStoreDeltaToCloud');
+        const fullUnitsSaved = Math.max(0, Math.round((1_900_000 - approxBytes) / 1024));
+        if (fullUnitsSaved > 0) {
+          recordDeltaSavings(fullUnitsSaved);
+        }
+
+        setQuotaExceeded(false);
+        quotaCooldownUntilRef.current = 0;
+        setCloudDbStatus('available');
+        setCloudRevision(committedRevision);
+        setLastCloudSyncAt(new Date().toLocaleTimeString('ar-YE'));
+
+        return {
+          ok: true,
+          status: 'synced',
+          revision: committedRevision,
+          baseCheckpointRev: committedCheckpointRev,
+          deltaSeq: committedDeltaSeq
+        };
+      } catch (err: any) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg === 'NEEDS_CHECKPOINT') {
+          return { ok: false, status: 'needs_checkpoint' };
+        }
+        if (msg.startsWith('VERSION_CONFLICT:')) {
+          return {
+            ok: false,
+            status: 'conflict',
+            remoteRevision: Number(msg.split(':')[1] || 0)
+          };
+        }
+        if (isQuotaExceededError(err)) {
+          return {
+            ok: false,
+            status: 'quota_exceeded',
+            errorMessage: markQuotaBlocked(err, 'saveStoreDeltaToCloud')
+          };
+        }
+        const isOffline =
+          isFirestoreOfflineOrUnreachableError(err) ||
+          (typeof navigator !== 'undefined' && navigator.onLine === false);
+        setCloudError(msg);
+        recordFailedFirestoreWrite(msg, 'saveStoreDeltaToCloud');
+        if (isOffline) {
+          setCloudDbStatus('offline');
+          return { ok: false, status: 'offline', errorMessage: 'انقطع الاتصال بالإنترنت.' };
+        }
+        // If store_deltas rule rejects or transaction fails non-fatally, allow fallback checkpoint or error
+        if (isPermissionDeniedError(err)) {
+          return { ok: false, status: 'needs_checkpoint' };
+        }
+        setCloudDbStatus('error');
+        return { ok: false, status: 'error', errorMessage: msg };
+      } finally {
+        setIsSyncing(false);
+      }
+    },
+    [currentUser, sessionAuthorized, markQuotaBlocked, tryRecoverCloudSession]
+  );
+
+  const loadDeltaOpsRange = useCallback(
+    async (baseCheckpointRev: number, fromSeq: number, toSeq: number): Promise<StoreDeltaOp[] | null> => {
+      if (baseCheckpointRev <= 0 || toSeq < fromSeq || toSeq - fromSeq + 1 > 25) {
+        return null;
+      }
+      try {
+        const deltaSnaps = await Promise.all(
+          Array.from({ length: toSeq - fromSeq + 1 }, async (_, idx) => {
+            const seq = fromSeq + idx;
+            const deltaId = sanitizeDocId(`main_backup_cp_${baseCheckpointRev}_d_${seq}`);
+            const snap = await getDocFromServer(doc(db, 'store_deltas', deltaId));
+            recordSuccessfulFirestoreRead(1, Math.max(1024, JSON.stringify(snap.data() || {}).length), 'loadDeltaOpsRange');
+            if (!snap.exists()) {
+              throw new Error(`MISSING_DELTA:${deltaId}`);
+            }
+            const dData = snap.data();
+            const payloadJson = String(dData.payloadJson || '[]');
+            if (dData.checksum) {
+              const actual = await computeSha256Hex(payloadJson);
+              if (actual !== dData.checksum) {
+                throw new Error(`DELTA_CHECKSUM_MISMATCH:${deltaId}`);
+              }
+            }
+            const ops = JSON.parse(payloadJson);
+            if (!Array.isArray(ops)) {
+              throw new Error(`INVALID_DELTA_ARRAY:${deltaId}`);
+            }
+            return ops as StoreDeltaOp[];
+          })
+        );
+        return deltaSnaps.flat();
+      } catch {
+        return null;
+      }
+    },
+    []
   );
 
   const loadStoreFromCloud = useCallback(
-    async (knownCache?: { revision?: number; checksum?: string }): Promise<CloudStoreLoadResult | null> => {
+    async (knownCache?: CloudKnownCache): Promise<CloudStoreLoadResult | null> => {
       const activeUser = auth.currentUser || currentUser;
       if (!activeUser || !sessionAuthorized || isLoggingOutRef.current) return null;
+      if (Date.now() < quotaCooldownUntilRef.current) {
+        return null;
+      }
+
       setIsSyncing(true);
       setCloudError(null);
       const statePath = 'store_state/main_backup';
@@ -935,12 +1372,21 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         const stateRef = doc(db, 'store_state', 'main_backup');
         let snap;
         try {
-          snap = await getDocFromServer(stateRef);
+          snap = await executeTransientReadWithBackoff(() => getDocFromServer(stateRef), {
+            shouldAbort: () => isLoggingOutRef.current
+          });
+          recordSuccessfulFirestoreRead(1, 2048, 'loadStoreFromCloud');
         } catch (readErr: any) {
           if (isLoggingOutRef.current) return null;
+          if (isQuotaExceededError(readErr)) {
+            markQuotaBlocked(readErr, 'loadStoreFromCloud');
+            throw readErr;
+          }
           if (isPermissionDeniedError(readErr) && (await tryRecoverCloudSession())) {
             snap = await getDocFromServer(stateRef);
+            recordSuccessfulFirestoreRead(1, 2048, 'loadStoreFromCloud');
           } else {
+            recordFailedFirestoreRead(readErr?.message, 'loadStoreFromCloud');
             if (isPermissionDeniedError(readErr)) {
               handleFirestoreError(readErr, OperationType.GET, statePath);
             }
@@ -954,19 +1400,25 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         const data = snap.data();
         const updatedAtIso = toIsoDate(data.updatedAt);
         const revision = Number(data.revision || 0);
+        const baseCheckpointRev = Number(data.baseCheckpointRev || revision || 0);
+        const deltaSeq = Number(data.deltaSeq || 0);
         const activeVersionId = data.activeVersionId as string | undefined;
         const expectedChecksum = data.checksum as string | undefined;
         const expectedTotalChars = Number(data.totalChars || 0);
         const originDeviceId = (data.originDeviceId || data.deviceId) as string | undefined;
 
-        // Fast manifest-only verification: if local verified cloud cache matches revision + checksum, skip downloading 1.95MB shards
+        setCloudDbStatus('available');
+        setQuotaExceeded(false);
+
+        // Fast manifest-only verification: if local verified cloud cache matches revision + checksum, skip downloading shards
         if (
           knownCache?.revision &&
           knownCache.revision > 0 &&
           revision === knownCache.revision &&
           knownCache?.checksum &&
           expectedChecksum &&
-          expectedChecksum === knownCache.checksum
+          expectedChecksum === knownCache.checksum &&
+          (knownCache.deltaSeq === undefined || knownCache.deltaSeq === deltaSeq)
         ) {
           setCloudRevision(revision);
           setLastCloudSyncAt(new Date().toLocaleTimeString('ar-YE'));
@@ -984,12 +1436,55 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             dataJson: '',
             notModified: true,
             revision,
+            baseCheckpointRev,
+            deltaSeq,
             activeVersionId,
             checksum: expectedChecksum,
             originDeviceId,
             updatedAtIso,
             chunkCount: Number(data.chunkCount || 0)
           };
+        }
+
+        // Incremental Delta Pull Path: local browser already has the exact base checkpoint, fetch only new deltas
+        if (
+          knownCache?.baseCheckpointRev &&
+          knownCache.baseCheckpointRev > 0 &&
+          baseCheckpointRev === knownCache.baseCheckpointRev &&
+          deltaSeq > (knownCache.deltaSeq ?? 0) &&
+          deltaSeq <= 20
+        ) {
+          const deltaOps = await loadDeltaOpsRange(
+            baseCheckpointRev,
+            (knownCache.deltaSeq ?? 0) + 1,
+            deltaSeq
+          );
+          if (deltaOps) {
+            setCloudRevision(revision);
+            setLastCloudSyncAt(new Date().toLocaleTimeString('ar-YE'));
+            setChunkInfo({
+              storageMode: data.storageMode === 'chunked_v2' ? 'chunked_v2' : 'inline_v1',
+              chunkCount: Number(data.chunkCount || 0),
+              totalChars: expectedTotalChars,
+              revision,
+              activeVersionId,
+              checksum: expectedChecksum,
+              originDeviceId,
+              updatedAtIso
+            });
+            return {
+              dataJson: '',
+              incrementalDeltaOps: deltaOps,
+              revision,
+              baseCheckpointRev,
+              deltaSeq,
+              activeVersionId,
+              checksum: expectedChecksum,
+              originDeviceId,
+              updatedAtIso,
+              chunkCount: 0
+            };
+          }
         }
 
         if (data.storageMode === 'chunked_v2' && Number(data.chunkCount || 0) > 0) {
@@ -1007,10 +1502,12 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                 let shardSnap;
                 try {
                   shardSnap = await getDocFromServer(doc(db, 'store_shards', shardId));
+                  recordSuccessfulFirestoreRead(1, CHUNK_CHAR_SIZE, 'loadStoreFromCloud_shard');
                 } catch (firstErr: any) {
                   if (isLoggingOutRef.current) throw firstErr;
                   if (isPermissionDeniedError(firstErr) && (await tryRecoverCloudSession())) {
                     shardSnap = await getDocFromServer(doc(db, 'store_shards', shardId));
+                    recordSuccessfulFirestoreRead(1, CHUNK_CHAR_SIZE, 'loadStoreFromCloud_shard');
                   } else {
                     throw firstErr;
                   }
@@ -1025,8 +1522,8 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                 if (Number(sData.chunkCount) !== count) {
                   throw new Error(`تضارب عدد الأجزاء في ${shardId}`);
                 }
-                if (revision > 0 && Number(sData.revision) !== revision) {
-                  throw new Error(`الجزء ${shardId} ينتمي لإصدار مختلف (${sData.revision} != ${revision})`);
+                if (baseCheckpointRev > 0 && Number(sData.revision) !== baseCheckpointRev && Number(sData.revision) !== revision) {
+                  throw new Error(`الجزء ${shardId} ينتمي لإصدار مختلف (${sData.revision} != ${baseCheckpointRev})`);
                 }
                 return String(sData.payload || '');
               } catch (shardErr) {
@@ -1059,6 +1556,11 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             throw new Error('بنية بيانات Cloud Firestore غير مكتملة');
           }
 
+          let trailingDeltas: StoreDeltaOp[] | undefined;
+          if (baseCheckpointRev > 0 && deltaSeq > 0) {
+            trailingDeltas = (await loadDeltaOpsRange(baseCheckpointRev, 1, deltaSeq)) || undefined;
+          }
+
           setCloudRevision(revision);
           setLastCloudSyncAt(new Date().toLocaleTimeString('ar-YE'));
           setChunkInfo({
@@ -1076,6 +1578,9 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             dataJson: joined,
             parsedData: parsedCheck,
             revision,
+            baseCheckpointRev,
+            deltaSeq,
+            incrementalDeltaOps: trailingDeltas,
             activeVersionId,
             checksum: expectedChecksum,
             originDeviceId,
@@ -1084,45 +1589,56 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           };
         }
 
-      if (typeof data.dataJson === 'string' && data.dataJson.length > 0) {
-        if (expectedChecksum) {
-          const actualChecksum = await computeSha256Hex(data.dataJson);
-          if (actualChecksum !== expectedChecksum) {
-            throw new Error('فشل التحقق من Checksum للبيانات المضمنة.');
+        if (typeof data.dataJson === 'string' && data.dataJson.length > 0) {
+          if (expectedChecksum) {
+            const actualChecksum = await computeSha256Hex(data.dataJson);
+            if (actualChecksum !== expectedChecksum) {
+              throw new Error('فشل التحقق من Checksum للبيانات المضمنة.');
+            }
           }
+          setCloudRevision(revision);
+          setLastCloudSyncAt(new Date().toLocaleTimeString('ar-YE'));
+          setChunkInfo({
+            storageMode: 'inline_v1',
+            chunkCount: 1,
+            totalChars: data.dataJson.length,
+            revision,
+            activeVersionId,
+            checksum: expectedChecksum,
+            originDeviceId,
+            updatedAtIso
+          });
+          return {
+            dataJson: data.dataJson,
+            revision,
+            baseCheckpointRev,
+            deltaSeq,
+            activeVersionId,
+            checksum: expectedChecksum,
+            originDeviceId,
+            updatedAtIso,
+            chunkCount: 1
+          };
         }
-        setCloudRevision(revision);
-        setLastCloudSyncAt(new Date().toLocaleTimeString('ar-YE'));
-        setChunkInfo({
-          storageMode: 'inline_v1',
-          chunkCount: 1,
-          totalChars: data.dataJson.length,
-          revision,
-          activeVersionId,
-          checksum: expectedChecksum,
-          originDeviceId,
-          updatedAtIso
-        });
-        return {
-          dataJson: data.dataJson,
-          revision,
-          activeVersionId,
-          checksum: expectedChecksum,
-          originDeviceId,
-          updatedAtIso,
-          chunkCount: 1
-        };
-      }
 
-      return null;
-    } catch (err: any) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setCloudError(msg);
-      throw err;
-    } finally {
-      setIsSyncing(false);
-    }
-  }, [currentUser, sessionAuthorized]);
+        return null;
+      } catch (err: any) {
+        if (isQuotaExceededError(err)) {
+          markQuotaBlocked(err, 'loadStoreFromCloud');
+        } else if (isFirestoreOfflineOrUnreachableError(err)) {
+          setCloudDbStatus('offline');
+        } else {
+          setCloudDbStatus('error');
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        setCloudError(msg);
+        throw err;
+      } finally {
+        setIsSyncing(false);
+      }
+    },
+    [currentUser, sessionAuthorized, loadDeltaOpsRange, markQuotaBlocked, tryRecoverCloudSession]
+  );
 
   const subscribeToCloudStore = useCallback(
     (onRemoteManifest: (manifest: CloudManifestEvent) => void): (() => void) => {
@@ -1177,10 +1693,12 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             }
             recoveryAttempted = false;
             setFirebaseRealtimeStatus('connected');
+            setCloudDbStatus('available');
             setCloudError(null);
             if (!snap.exists() || snap.metadata.fromCache) return;
 
             const data = snap.data();
+            recordRealtimeSnapshotEvent(2048, 'subscribeToCloudStore');
             const revision = Number(data.revision || 0);
             const activeVersionId = data.activeVersionId as string | undefined;
             const checksum = data.checksum as string | undefined;
@@ -1210,8 +1728,13 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             });
           },
           (error) => {
-            // Silently ignore errors triggered by intentional logout / component teardown
             if (disposed || isLoggingOutRef.current) return;
+
+            if (isQuotaExceededError(error)) {
+              markQuotaBlocked(error, 'subscribeToCloudStore');
+              setFirebaseRealtimeStatus('disconnected');
+              return;
+            }
 
             if (isPermissionDeniedError(error) && !recoveryAttempted) {
               recoveryAttempted = true;
@@ -1247,7 +1770,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
       return cleanup;
     },
-    [currentUser, sessionAuthorized, tryRecoverCloudSession]
+    [currentUser, sessionAuthorized, markQuotaBlocked, tryRecoverCloudSession]
   );
 
   const getConnectedCloudDevices = useCallback(async (): Promise<DeviceSyncRecord[]> => {
@@ -1258,6 +1781,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       const colRef = collection(db, colPath);
       const q = query(colRef, where('userId', '==', activeUser.uid));
       const snap = await getDocs(q);
+      recordSuccessfulFirestoreRead(Math.max(1, snap.size), Math.max(1024, snap.size * 512), 'getConnectedCloudDevices');
       const list: DeviceSyncRecord[] = [];
       snap.forEach((d) => {
         const v = d.data();
@@ -1296,6 +1820,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       const colRef = collection(db, colPath);
       const q = query(colRef, where('userId', '==', activeUser.uid), orderBy('createdAt', 'desc'), limit(20));
       const snap = await getDocs(q);
+      recordSuccessfulFirestoreRead(Math.max(1, snap.size), Math.max(1024, snap.size * 512), 'getRecentCloudAuditLogs');
       const logs: CloudAuditEntry[] = [];
       snap.forEach((d) => {
         const v = d.data();
@@ -1351,6 +1876,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         } else {
           await setDoc(ref, { ...payload, createdAt: serverTimestamp() });
         }
+        recordSuccessfulFirestoreWrite(1, 512, 'recordSyncConflictInCloud');
       } catch (err) {
         console.warn('Could not log conflict document:', err);
       }
@@ -1362,8 +1888,11 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     <FirebaseContext.Provider
       value={{
         currentUser,
+        firebaseAuthenticated,
         sessionAuthorized,
         sessionRole,
+        sessionAccountKey,
+        sessionAccountName,
         loading,
         isSyncing,
         lastCloudSyncAt,
@@ -1372,12 +1901,16 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         firebaseRealtimeStatus,
         authError,
         cloudError,
+        quotaExceeded,
+        cloudDbStatus,
         anonymousProviderDisabled,
+        resetQuotaCooldown,
         connectCloudWithPasswordSession,
         signInWithGoogleOwner,
         logout,
         testConnectionNow,
         saveStoreToCloud,
+        saveStoreDeltaToCloud,
         loadStoreFromCloud,
         subscribeToCloudStore,
         getConnectedCloudDevices,

@@ -165,9 +165,9 @@ service cloud.firestore {
         return data.keys().hasAll(['id', 'userId', 'storageMode', 'chunkCount', 'totalChars', 'revision', 'createdAt', 'updatedAt']) &&
                data.keys().hasOnly([
                  'id', 'userId', 'version', 'activeVersionId', 'storageMode', 'chunkCount',
-                 'totalChars', 'revision', 'baseRevision', 'checksum', 'originDeviceId',
-                 'deviceId', 'schemaVersion', 'tombstonesCount', 'pendingConflictsCount',
-                 'dataJson', 'summary', 'createdAt', 'updatedAt'
+                 'totalChars', 'revision', 'baseRevision', 'baseCheckpointRev', 'deltaSeq',
+                 'checksum', 'originDeviceId', 'deviceId', 'schemaVersion', 'tombstonesCount',
+                 'pendingConflictsCount', 'dataJson', 'summary', 'createdAt', 'updatedAt'
                ]) &&
                data.id is string && data.id == 'main_backup' &&
                data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128 &&
@@ -181,6 +181,8 @@ service cloud.firestore {
                (!('version' in data) || (data.version is string && data.version.size() <= 32)) &&
                (!('activeVersionId' in data) || (data.activeVersionId is string && data.activeVersionId.size() <= 64)) &&
                (!('baseRevision' in data) || (data.baseRevision is int && data.baseRevision >= 0)) &&
+               (!('baseCheckpointRev' in data) || (data.baseCheckpointRev is int && data.baseCheckpointRev >= 0)) &&
+               (!('deltaSeq' in data) || (data.deltaSeq is int && data.deltaSeq >= 0 && data.deltaSeq <= 1000)) &&
                (!('checksum' in data) || (data.checksum is string && data.checksum.size() <= 128)) &&
                (!('originDeviceId' in data) || (data.originDeviceId is string && data.originDeviceId.size() <= 128)) &&
                (!('deviceId' in data) || (data.deviceId is string && data.deviceId.size() <= 128)) &&
@@ -207,9 +209,9 @@ service cloud.firestore {
                        incoming().revision >= existing().revision &&
                        incoming().diff(existing()).affectedKeys().hasOnly([
                          'userId', 'version', 'activeVersionId', 'storageMode', 'chunkCount',
-                         'totalChars', 'revision', 'baseRevision', 'checksum', 'originDeviceId',
-                         'deviceId', 'schemaVersion', 'tombstonesCount', 'pendingConflictsCount',
-                         'dataJson', 'summary', 'updatedAt'
+                         'totalChars', 'revision', 'baseRevision', 'baseCheckpointRev', 'deltaSeq',
+                         'checksum', 'originDeviceId', 'deviceId', 'schemaVersion', 'tombstonesCount',
+                         'pendingConflictsCount', 'dataJson', 'summary', 'updatedAt'
                        ]);
       allow delete: if false;
     }
@@ -367,6 +369,45 @@ service cloud.firestore {
                        isValidAuditLog(incoming()) &&
                        incoming().createdAt == request.time;
       allow update, delete: if false; // Immutable audit trail
+    }
+
+    // 8. Incremental Store Deltas (immutable delta batches atop a base checkpoint)
+    match /store_deltas/{deltaId} {
+      function isValidDeltaId(id) {
+        return isValidId(id) && id.matches('^main_backup_cp_[0-9]+_d_[0-9]+$');
+      }
+
+      function isValidStoreDelta(data) {
+        return data.keys().hasAll([
+                 'id', 'userId', 'deviceId', 'baseCheckpointRev', 'deltaSeq',
+                 'revision', 'payloadJson', 'checksum', 'opsCount', 'createdAt'
+               ]) &&
+               data.keys().hasOnly([
+                 'id', 'userId', 'deviceId', 'baseCheckpointRev', 'deltaSeq',
+                 'revision', 'payloadJson', 'checksum', 'opsCount', 'summary', 'createdAt'
+               ]) &&
+               data.id is string && data.id == deltaId && isValidDeltaId(data.id) &&
+               data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128 &&
+               data.userId == request.auth.uid &&
+               data.deviceId is string && isValidId(data.deviceId) &&
+               data.baseCheckpointRev is int && data.baseCheckpointRev >= 1 &&
+               data.deltaSeq is int && data.deltaSeq >= 1 && data.deltaSeq <= 1000 &&
+               data.revision is int && data.revision >= 1 &&
+               data.payloadJson is string && data.payloadJson.size() > 0 && data.payloadJson.size() <= 650000 &&
+               data.checksum is string && data.checksum.size() > 0 && data.checksum.size() <= 128 &&
+               data.opsCount is int && data.opsCount >= 1 && data.opsCount <= 100 &&
+               data.createdAt is timestamp &&
+               (!('summary' in data) || (data.summary is string && data.summary.size() <= 512));
+      }
+
+      allow get: if isAuthorizedSession() && isValidDeltaId(deltaId);
+      allow list: if false; // Always read deterministically by checkpoint + deltaSeq
+      allow create: if isOperatorSession() &&
+                       isValidDeltaId(deltaId) &&
+                       isValidStoreDelta(incoming()) &&
+                       incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isFinancialEditorSession() && isValidDeltaId(deltaId);
     }
   }
 }

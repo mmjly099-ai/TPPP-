@@ -131,16 +131,26 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) 
       // ignore storage errors
     }
 
+    const ownerEmail =
+      currentUser?.email && isApprovedOwnerEmail(currentUser.email)
+        ? currentUser.email.trim().toLowerCase()
+        : APPROVED_OWNER_EMAIL;
+    const ownerAccountKey = ownerEmail === APPROVED_OWNER_EMAIL ? 'admin_1' : 'admin_2';
+    const ownerAccountName = `مالك المتجر (${ownerEmail})`;
+
     setAuthSession({
       token,
-      role,
+      role: 'owner',
       firebaseProof,
       issuedAtMs,
-      expiresAtMs
+      expiresAtMs,
+      accountKey: ownerAccountKey,
+      accountName: ownerAccountName,
+      identifier: ownerEmail
     });
 
     // Establish verified Firebase owner Auth & store_sessions/{uid} gate before unlocking
-    const cloudConnected = await connectCloudWithPasswordSession(firebaseProof, role, trimmed);
+    const cloudConnected = await connectCloudWithPasswordSession(firebaseProof, 'owner', trimmed);
 
     if (!cloudConnected) {
       setIsSubmitting(false);
@@ -248,10 +258,10 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) 
             <div className="space-y-1.5">
               <label className="text-xs font-bold text-slate-700 flex items-center justify-between">
                 <span>دور المستخدم / الصلاحية</span>
-                <span className="text-[11px] text-slate-400 font-normal">مربوط بصلاحيات السحابة</span>
+                <span className="text-[11px] text-slate-400 font-normal">دخول حصري للمالك</span>
               </label>
               <div className="relative">
-                <div className="absolute right-3.5 top-3 text-slate-400">
+                <div className="absolute right-3.5 top-3 text-amber-600">
                   <UserCheck className="w-4 h-4" />
                 </div>
                 <select
@@ -260,10 +270,6 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) 
                   className="w-full pr-10 pl-4 py-2.5 text-xs font-bold rounded-xl border border-slate-200 bg-slate-50/50 focus:bg-white focus:border-amber-500 text-slate-800"
                 >
                   <option value="owner">المالك / المدير العام (صلاحية كاملة)</option>
-                  <option value="accountant">محاسب (القيود والمالية والتسويات)</option>
-                  <option value="manager">مدير تشغيل (الطلبات والشحنات والعملاء)</option>
-                  <option value="cashier">أمين صندوق (سندات القبض والمصاريف)</option>
-                  <option value="viewer">مشاهد فقط (استعراض بدون تعديل)</option>
                 </select>
               </div>
             </div>
