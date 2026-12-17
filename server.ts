@@ -26,17 +26,20 @@ const loginRateLimiter = new Map<string, { count: number; resetAt: number }>();
 export type BreakerState = 'closed' | 'open' | 'half_open';
 
 export class ServerCircuitBreaker {
+  public readonly name: string;
+  private readonly failureThreshold: number;
+  private readonly cooldownMs: number;
   private failures = 0;
   private state: BreakerState = 'closed';
   private openedUntil = 0;
   private lastError: string | null = null;
   private lastFailureAt: string | null = null;
 
-  constructor(
-    public readonly name: string,
-    private readonly failureThreshold = 3,
-    private readonly cooldownMs = 30_000
-  ) {}
+  constructor(name: string, failureThreshold = 3, cooldownMs = 30_000) {
+    this.name = name;
+    this.failureThreshold = failureThreshold;
+    this.cooldownMs = cooldownMs;
+  }
 
   canExecute(): boolean {
     if (this.state === 'open') {

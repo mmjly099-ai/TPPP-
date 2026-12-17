@@ -5,10 +5,19 @@ let cachedApp: Express | null = null;
 async function getApp(): Promise<Express> {
   process.env.TOPSTORE_SKIP_AUTOSTART = '1';
   if (!cachedApp) {
-    const mod = await import('../server');
+    let mod: any;
+    try {
+      mod = await import('../server.ts');
+    } catch (firstErr: any) {
+      if (firstErr?.code === 'ERR_MODULE_NOT_FOUND') {
+        mod = await import('../server');
+      } else {
+        throw firstErr;
+      }
+    }
     cachedApp = mod.createTopStoreApiApp();
   }
-  return cachedApp;
+  return cachedApp!;
 }
 
 export function normalizeVercelApiUrl(req: any): void {
