@@ -25,11 +25,15 @@ const SERVER_DIRNAME = (() => {
 })();
 
 function resolveProjectFile(relPath: string): string {
-  const fromDir = path.resolve(SERVER_DIRNAME, relPath);
-  if (fs.existsSync(fromDir)) return fromDir;
-  const fromCwd = path.resolve(process.cwd(), relPath);
-  if (fs.existsSync(fromCwd)) return fromCwd;
-  return fromDir;
+  const candidates = [
+    path.resolve(SERVER_DIRNAME, relPath),
+    path.resolve(process.cwd(), relPath),
+    path.resolve(SERVER_DIRNAME, '..', relPath)
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return candidates[0];
 }
 
 // Strictly Two Equal Full-Admin Accounts Policy
@@ -310,6 +314,134 @@ export function resolveConfiguredAdminAccounts(): {
       (Boolean(slots[1].normalizedEmail) && slots[1].normalizedEmail === slots[0].normalizedIdentifier));
 
   return { slots, duplicateIdentifier: duplicateId || duplicateEmail || crossMatch, missingSlots };
+}
+
+export interface ApprovedDirectAdminSlot {
+  accountKey: AdminAccountKey;
+  emails: string[];
+  displayName: string;
+}
+
+let cachedFirestoreRulesEmails: { admin1: string[]; admin2: string[] } | null = null;
+
+function readFirestoreRulesAdminEmails(): { admin1: string[]; admin2: string[] } {
+  if (cachedFirestoreRulesEmails) return cachedFirestoreRulesEmails;
+  const result: { admin1: string[]; admin2: string[] } = { admin1: [], admin2: [] };
+  try {
+    const rulesPath = resolveProjectFile('firestore.rules');
+    if (fs.existsSync(rulesPath)) {
+      const rawRules = fs.readFileSync(rulesPath, 'utf8');
+      const stripComments = (src: string) =>
+        src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+      const extractFnEmails = (fnName: string): string[] => {
+        const fnRegex = new RegExp(`function\\s+${fnName}\\s*\\([^)]*\\)\\s*\\{([\\s\\S]*?)\\}`, 'm');
+        const match = fnRegex.exec(rawRules);
+        if (!match?.[1]) return [];
+        const cleanBody = stripComments(match[1]);
+        const emails: string[] = [];
+        const eqRegex = /request\.auth\.token\.email\s*==\s*["']([^"']+)["']/g;
+        let m: RegExpExecArray | null;
+        while ((m = eqRegex.exec(cleanBody)) !== null) {
+          const norm = normalizeAccountIdentifier(m[1]);
+          if (EMAIL_PATTERN.test(norm) && !emails.includes(norm)) {
+            emails.push(norm);
+          }
+        }
+        return emails;
+      };
+      result.admin1 = extractFnEmails('isAdmin1Email');
+      result.admin2 = extractFnEmails('isAdmin2Email');
+    }
+  } catch {
+    // ignore rules read errors
+  }
+  cachedFirestoreRulesEmails = result;
+  return result;
+}
+
+export function resolveApprovedDirectAdminEmails(): {
+  slots: ApprovedDirectAdminSlot[];
+  duplicateEmail: boolean;
+} {
+  const rulesEmails = readFirestoreRulesAdminEmails();
+  const defs: Array<{
+    key: AdminAccountKey;
+    idEnv: string;
+    emailEnv: string;
+    nameEnv: string;
+    fallbackLabel: string;
+    rulesFallbackEmails: string[];
+  }> = [
+    {
+      key: 'admin_1',
+      idEnv: 'TOPSTORE_ADMIN1_IDENTIFIER',
+      emailEnv: 'TOPSTORE_ADMIN1_EMAIL',
+      nameEnv: 'TOPSTORE_ADMIN1_NAME',
+      fallbackLabel: 'المسؤول الأول (Admin 1)',
+      rulesFallbackEmails: rulesEmails.admin1
+    },
+    {
+      key: 'admin_2',
+      idEnv: 'TOPSTORE_ADMIN2_IDENTIFIER',
+      emailEnv: 'TOPSTORE_ADMIN2_EMAIL',
+      nameEnv: 'TOPSTORE_ADMIN2_NAME',
+      fallbackLabel: 'المسؤول الثاني (Admin 2)',
+      rulesFallbackEmails: rulesEmails.admin2
+    }
+  ];
+
+  const slots: ApprovedDirectAdminSlot[] = [];
+  for (const def of defs) {
+    const rawId = stripBidiAndTrim(process.env[def.idEnv]);
+    const normalizedId = normalizeAccountIdentifier(rawId);
+    const explicitEmail = normalizeAccountIdentifier(process.env[def.emailEnv]);
+    const hasEnvSlotOverride = Boolean(normalizedId || explicitEmail);
+
+    let emails: string[] = [];
+    if (EMAIL_PATTERN.test(explicitEmail)) {
+      emails = [explicitEmail];
+    } else if (EMAIL_PATTERN.test(normalizedId)) {
+      emails = [normalizedId];
+    } else if (!hasEnvSlotOverride) {
+      emails = [...def.rulesFallbackEmails];
+    }
+
+    if (emails.length > 0) {
+      const customName = stripBidiAndTrim(process.env[def.nameEnv]);
+      slots.push({
+        accountKey: def.key,
+        emails,
+        displayName: customName || def.fallbackLabel
+      });
+    }
+  }
+
+  let duplicateEmail = false;
+  if (slots.length === 2) {
+    const s1 = new Set(slots[0].emails);
+    duplicateEmail = slots[1].emails.some((e) => s1.has(e));
+  }
+
+  return { slots, duplicateEmail };
+}
+
+export function matchApprovedDirectAdminEmail(
+  verifiedEmail: string
+): { ok: boolean; reason?: 'DUPLICATE_CONFIG' | 'UNCONFIGURED' | 'EMAIL_NOT_AUTHORIZED'; accountKey?: AdminAccountKey; displayName?: string } {
+  const { slots, duplicateEmail } = resolveApprovedDirectAdminEmails();
+  if (duplicateEmail) {
+    return { ok: false, reason: 'DUPLICATE_CONFIG' };
+  }
+  if (slots.length === 0) {
+    return { ok: false, reason: 'UNCONFIGURED' };
+  }
+  const norm = normalizeAccountIdentifier(verifiedEmail);
+  for (const slot of slots) {
+    if (slot.emails.some((allowed) => constantTimeStringMatch(norm, allowed))) {
+      return { ok: true, accountKey: slot.accountKey, displayName: slot.displayName };
+    }
+  }
+  return { ok: false, reason: 'EMAIL_NOT_AUTHORIZED' };
 }
 
 export type CloudAuthMode = 'firebase_client_auth' | 'custom_token';
@@ -1055,6 +1187,72 @@ export function createTopStoreApiApp(options?: {
   const app = express();
   app.set('trust proxy', 1);
 
+  const resolveFirebaseIdToken = (idToken: string) =>
+    options?.firebaseIdTokenVerifier
+      ? options.firebaseIdTokenVerifier(idToken)
+      : verifyFirebaseIdToken(idToken);
+
+  // Per-app server auth middleware supporting both signed HMAC session tokens AND stateless Vercel RS256 Firebase ID Token fallback
+  const requireAppServerAuth = async (
+    req: express.Request,
+    res: express.Response,
+    next: express.NextFunction
+  ) => {
+    const token = extractBearerToken(req);
+    if (!token || revokedTokens.has(token)) {
+      return res.status(401).json({
+        success: false,
+        errorCode: 'UNAUTHORIZED',
+        message: 'انتهت الجلسة أو بيانات المصادقة غير صالحة. يرجى تسجيل الدخول بأحد الحسابين الإداريين المعتمدين.'
+      });
+    }
+
+    const check = verifySignedSessionToken(token);
+    if (
+      check.valid &&
+      check.role === 'owner' &&
+      check.accountKey &&
+      VALID_ADMIN_ACCOUNT_KEYS.has(check.accountKey)
+    ) {
+      (req as any).authSession = check;
+      return next();
+    }
+
+    const rawFbIdToken =
+      typeof req.headers['x-firebase-id-token'] === 'string'
+        ? req.headers['x-firebase-id-token'].trim()
+        : '';
+    if (rawFbIdToken) {
+      try {
+        const verifiedToken = await resolveFirebaseIdToken(rawFbIdToken);
+        if (verifiedToken.emailVerified && verifiedToken.signInProvider !== 'anonymous') {
+          const matched = matchApprovedDirectAdminEmail(verifiedToken.email);
+          if (matched.ok && matched.accountKey && matched.displayName) {
+            (req as any).authSession = {
+              valid: true,
+              role: 'owner',
+              accountKey: matched.accountKey,
+              accountId: matched.accountKey,
+              accountName: matched.displayName,
+              scopeUid: verifiedToken.uid,
+              firebaseEmail: verifiedToken.email,
+              cloudDualVerified: true
+            } satisfies VerifiedSessionInfo;
+            return next();
+          }
+        }
+      } catch {
+        // Fall through to unified 401
+      }
+    }
+
+    return res.status(401).json({
+      success: false,
+      errorCode: 'UNAUTHORIZED',
+      message: 'انتهت الجلسة أو بيانات المصادقة غير صالحة. يرجى تسجيل الدخول بأحد الحسابين الإداريين المعتمدين.'
+    });
+  };
+
   const serverBootTimeMs = Date.now();
   const apiRateLimiter = new Map<string, { count: number; resetAt: number }>();
   const RATE_LIMIT_MAX = Math.max(5, options?.rateLimitMaxPerMinute ?? 120);
@@ -1362,6 +1560,7 @@ export function createTopStoreApiApp(options?: {
   // Safe public policy descriptor (exposes zero secrets/identifiers/emails/names)
   app.get('/api/auth/policy', (_req, res) => {
     const { slots, duplicateIdentifier, missingSlots } = resolveConfiguredAdminAccounts();
+    const directPolicy = resolveApprovedDirectAdminEmails();
     const saStatus = inspectFirebaseServiceAccountStatus();
     const emailConfiguredCount = slots.filter((s) => Boolean(s.normalizedEmail)).length;
     return res.json({
@@ -1371,6 +1570,8 @@ export function createTopStoreApiApp(options?: {
       customTokenDiagnostics: saStatus.reason,
       firebaseProjectConfigured: Boolean(getFirebaseProjectId()),
       sessionSecretConfigured: Boolean(process.env.SESSION_SECRET?.trim()),
+      directFirebaseAuthSupported: directPolicy.slots.length > 0 && !directPolicy.duplicateEmail,
+      directAdminSlotsCount: directPolicy.slots.length,
       maxAccounts: 2,
       selfRegistrationEnabled: false,
       configuredCount: slots.length,
@@ -1470,8 +1671,104 @@ export function createTopStoreApiApp(options?: {
     });
   });
 
+  // Direct 1-Step Firebase Login ("مثل أول": Google Sign-In or Firebase Email/Password verified cryptographically against approved admin emails)
+  app.post('/api/auth/firebase-direct', async (req, res) => {
+    const clientIp = String(req.ip || req.socket?.remoteAddress || 'unknown');
+    const now = Date.now();
+    const limitState = loginRateLimiter.get(clientIp);
+    if (limitState && limitState.resetAt > now && limitState.count >= 25) {
+      return res.status(429).json({
+        success: false,
+        message: 'تم تجاوز الحد الأقصى لمحاولات الدخول. يرجى المحاولة بعد دقائق.'
+      });
+    }
+
+    const idToken = typeof req.body?.idToken === 'string' ? req.body.idToken.trim() : '';
+    if (!idToken) {
+      return res.status(400).json({
+        success: false,
+        errorCode: 'MISSING_ID_TOKEN',
+        message: 'رمز التحقق من Firebase Auth (idToken) مطلوب.'
+      });
+    }
+
+    let verifiedToken: VerifiedFirebaseIdTokenPayload;
+    try {
+      verifiedToken = await resolveFirebaseIdToken(idToken);
+    } catch (err: any) {
+      const reason = String(err?.message || 'INVALID_ID_TOKEN');
+      const isUnverified = reason === 'EMAIL_NOT_VERIFIED';
+      return res.status(isUnverified ? 403 : 401).json({
+        success: false,
+        errorCode: isUnverified ? 'EMAIL_NOT_VERIFIED' : 'INVALID_FIREBASE_ID_TOKEN',
+        message: isUnverified
+          ? 'يجب تأكيد البريد الإلكتروني لحساب Firebase قبل المتابعة.'
+          : 'فشل التحقق التشفيري من جلسة Firebase Auth.'
+      });
+    }
+
+    if (!verifiedToken.emailVerified || verifiedToken.signInProvider === 'anonymous') {
+      return res.status(403).json({
+        success: false,
+        errorCode: 'EMAIL_NOT_VERIFIED',
+        message: 'يلزم حساب Firebase موثق بالبريد الإلكتروني أو Google (الدخول المجهول مرفوض).'
+      });
+    }
+
+    const match = matchApprovedDirectAdminEmail(verifiedToken.email);
+    if (!match.ok || !match.accountKey || !match.displayName) {
+      if (match.reason === 'DUPLICATE_CONFIG') {
+        return res.status(503).json({
+          success: false,
+          errorCode: 'DUPLICATE_ADMIN_IDENTIFIERS',
+          message: 'تعارض في إعدادات البريد الإلكتروني للحسابين الإداريين.'
+        });
+      }
+      if (match.reason === 'UNCONFIGURED') {
+        return res.status(503).json({
+          success: false,
+          errorCode: 'ADMIN_ACCOUNTS_NOT_CONFIGURED',
+          message: 'لم يتم العثور على بريد إداري معتمد في قواعد النظام أو متغيرات البيئة.'
+        });
+      }
+
+      const nextCount = limitState && limitState.resetAt > now ? limitState.count + 1 : 1;
+      loginRateLimiter.set(clientIp, { count: nextCount, resetAt: now + 10 * 60 * 1000 });
+      return res.status(403).json({
+        success: false,
+        errorCode: 'FIREBASE_EMAIL_NOT_AUTHORIZED',
+        message: `البريد الإلكتروني (${verifiedToken.email}) غير مصرح له بالدخول. الدخول محصور بالحسابات الإدارية المعتمدة في النظام.`
+      });
+    }
+
+    loginRateLimiter.delete(clientIp);
+    const session = issueSignedSessionToken({
+      accountKey: match.accountKey,
+      accountId: match.accountKey,
+      accountName: match.displayName,
+      scopeUid: verifiedToken.uid,
+      firebaseEmail: verifiedToken.email,
+      cloudDualVerified: true
+    });
+
+    return res.json({
+      success: true,
+      role: 'owner' as ServerAuthRole,
+      accountKey: match.accountKey,
+      accountId: match.accountKey,
+      accountName: match.displayName,
+      uid: verifiedToken.uid,
+      email: verifiedToken.email,
+      cloudDualVerified: true,
+      firebaseProof: crypto.randomBytes(32).toString('hex'),
+      token: session.token,
+      issuedAtMs: session.issuedAtMs,
+      expiresAtMs: session.expiresAtMs
+    });
+  });
+
   // Dual Verification Step 2: Verify Firebase Client ID Token cryptographically & bind strictly to authenticated admin slot
-  app.post('/api/auth/firebase-verify', requireServerAuth, requireServerRole(['owner']), async (req, res) => {
+  app.post('/api/auth/firebase-verify', requireAppServerAuth, requireServerRole(['owner']), async (req, res) => {
     const authSession = (req as any).authSession as VerifiedSessionInfo;
     if (!authSession.accountKey || !authSession.accountId || !authSession.accountName) {
       return res.status(401).json({ success: false, errorCode: 'UNAUTHORIZED' });
@@ -1572,7 +1869,7 @@ export function createTopStoreApiApp(options?: {
     });
   });
 
-  app.post('/api/auth/firebase-token', requireServerAuth, (req, res) => {
+  app.post('/api/auth/firebase-token', requireAppServerAuth, (req, res) => {
     const authSession = (req as any).authSession as VerifiedSessionInfo;
     if (!authSession.accountKey || !authSession.accountName) {
       return res.status(401).json({ success: false, errorCode: 'UNAUTHORIZED' });
@@ -1615,7 +1912,7 @@ export function createTopStoreApiApp(options?: {
     });
   });
 
-  app.post('/api/auth/authorize-sensitive', requireServerAuth, (req, res) => {
+  app.post('/api/auth/authorize-sensitive', requireAppServerAuth, (req, res) => {
     const authSession = (req as any).authSession as VerifiedSessionInfo;
     const action = typeof req.body?.action === 'string' ? req.body.action.trim() : '';
     const allowedRoles = SENSITIVE_ACTION_ROLES[action];
@@ -1802,7 +2099,7 @@ export function createTopStoreApiApp(options?: {
   });
 
   // Pull local mirror data (authenticated, strictly secondary offline mirror to Cloud Firestore)
-  app.get('/api/sync/pull', requireServerAuth, requireServerRole(['owner']), async (req, res) => {
+  app.get('/api/sync/pull', requireAppServerAuth, requireServerRole(['owner']), async (req, res) => {
     try {
       const authSession = (req as any).authSession as VerifiedSessionInfo;
       let syncFileStat: fs.Stats | null = null;
@@ -1908,7 +2205,7 @@ export function createTopStoreApiApp(options?: {
   // Mirror confirmed Cloud Firestore state downward to local server store (equal full access for both admins)
   app.post(
     '/api/sync/push',
-    requireServerAuth,
+    requireAppServerAuth,
     requireServerRole(['owner']),
     async (req, res) => {
       try {
@@ -2012,7 +2309,7 @@ export function createTopStoreApiApp(options?: {
   );
 
   // Isolated Dry-Run Backup Integrity Verification (zero mutation to active serverStore)
-  app.post('/api/backup/verify', requireServerAuth, requireServerRole(['owner']), (req, res) => {
+  app.post('/api/backup/verify', requireAppServerAuth, requireServerRole(['owner']), (req, res) => {
     try {
       const { snapshot, expectedSha256 } = req.body || {};
       if (!snapshot || !snapshot.tables || typeof snapshot.tables !== 'object') {
@@ -2057,7 +2354,7 @@ export function createTopStoreApiApp(options?: {
   });
 
   // Live Server Health & Hardening Diagnostics Endpoint
-  app.get('/api/system/health', requireServerAuth, requireServerRole(['owner']), (_req, res) => {
+  app.get('/api/system/health', requireAppServerAuth, requireServerRole(['owner']), (_req, res) => {
     try {
       const externalCfg = resolveExternalMirrorConfig();
       const snapshotsCount = fs
@@ -2099,7 +2396,7 @@ export function createTopStoreApiApp(options?: {
   });
 
   // Server-side recoverable safety snapshots (owner-only + server sensitive-action grant + strictly path-confined)
-  app.post('/api/backup/snapshot', requireServerAuth, requireServerRole(['owner']), (req, res) => {
+  app.post('/api/backup/snapshot', requireAppServerAuth, requireServerRole(['owner']), (req, res) => {
     try {
       const authSession = (req as any).authSession as VerifiedSessionInfo;
       const { snapshot, reason, actionGrant } = req.body || {};
@@ -2136,7 +2433,7 @@ export function createTopStoreApiApp(options?: {
     }
   });
 
-  app.get('/api/backup/snapshots', requireServerAuth, requireServerRole(['owner']), (_req, res) => {
+  app.get('/api/backup/snapshots', requireAppServerAuth, requireServerRole(['owner']), (_req, res) => {
     try {
       const files = fs
         .readdirSync(SAFETY_SNAPSHOTS_DIR)
@@ -2159,7 +2456,7 @@ export function createTopStoreApiApp(options?: {
     }
   });
 
-  app.get('/api/backup/snapshots/:filename', requireServerAuth, requireServerRole(['owner']), (req, res) => {
+  app.get('/api/backup/snapshots/:filename', requireAppServerAuth, requireServerRole(['owner']), (req, res) => {
     try {
       const filename = String(req.params.filename || '');
       if (!/^safe_[a-zA-Z0-9_.-]+\.json$/.test(filename)) {
@@ -2180,7 +2477,7 @@ export function createTopStoreApiApp(options?: {
   });
 
   // Telemetry endpoint: list connected syncing devices strictly scoped to authenticated user's own session scope
-  app.get('/api/sync/devices', requireServerAuth, requireServerRole(['owner']), (req, res) => {
+  app.get('/api/sync/devices', requireAppServerAuth, requireServerRole(['owner']), (req, res) => {
     try {
       const authSession = (req as any).authSession as VerifiedSessionInfo;
       const callerScope = String(authSession.scopeUid || `srv_${authSession.accountKey || 'owner'}`)
@@ -2211,7 +2508,7 @@ export function createTopStoreApiApp(options?: {
   // Server-Side Smart Assistant Endpoint (equal full access for both admin accounts)
   app.post(
     '/api/assistant/chat',
-    requireServerAuth,
+    requireAppServerAuth,
     requireServerRole(['owner']),
     async (req, res) => {
     const apiKey = process.env.GEMINI_API_KEY;

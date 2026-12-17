@@ -13,6 +13,7 @@ export interface InMemoryAuthSession {
   identifier?: string;
   expectedEmail?: string;
   firebaseEmail?: string;
+  firebaseIdToken?: string;
   cloudDualVerified?: boolean;
   firebaseProof: string;
   firebaseCustomToken?: string;
@@ -258,7 +259,10 @@ export function clearAuthSession(): void {
 export function getAuthHeaders(): Record<string, string> {
   const s = getAuthSession();
   if (!s?.token) return {};
-  return { Authorization: `Bearer ${s.token}` };
+  return {
+    Authorization: `Bearer ${s.token}`,
+    ...(s.firebaseIdToken ? { 'X-Firebase-Id-Token': s.firebaseIdToken } : {})
+  };
 }
 
 export function subscribeAuthSession(cb: (session: InMemoryAuthSession | null) => void): () => void {

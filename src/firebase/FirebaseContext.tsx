@@ -3,6 +3,7 @@ import {
   User,
   GoogleAuthProvider,
   onAuthStateChanged,
+  onIdTokenChanged,
   signInWithCustomToken,
   signInWithEmailAndPassword,
   signInWithPopup,
@@ -283,6 +284,9 @@ interface FirebaseContextType {
     accountName?: string,
     emailPasswordFallback?: { email?: string; password?: string; silentAttempt?: boolean }
   ) => Promise<boolean>;
+  signInDirectWithGoogle: () => Promise<boolean>;
+  signInDirectWithEmailPassword: (email: string, password: string) => Promise<boolean>;
+  continueWithCurrentFirebaseUser: () => Promise<boolean>;
   signInCloudWithGoogle: () => Promise<boolean>;
   signInCloudWithEmailPassword: (email: string, password: string) => Promise<boolean>;
   logout: (options?: { revokeCloudSession?: boolean }) => Promise<void>;
@@ -346,6 +350,9 @@ const FirebaseContext = createContext<FirebaseContextType>({
   cloudAuthIssue: 'none',
   needsInteractiveCloudSignIn: false,
   connectCloudWithPasswordSession: async () => false,
+  signInDirectWithGoogle: async () => false,
+  signInDirectWithEmailPassword: async () => false,
+  continueWithCurrentFirebaseUser: async () => false,
   signInCloudWithGoogle: async () => false,
   signInCloudWithEmailPassword: async () => false,
   logout: async () => {},
@@ -590,7 +597,27 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       // set specific errors synchronously/asynchronously around onAuthStateChanged.
     });
 
-    return () => unsubscribe();
+    const unsubToken = onIdTokenChanged(auth, (user) => {
+      const mem = getAuthSession();
+      if (!mem?.token || !user) return;
+      void user
+        .getIdToken(false)
+        .then((idToken) => {
+          const latestMem = getAuthSession();
+          if (latestMem?.token === mem.token && idToken && latestMem.firebaseIdToken !== idToken) {
+            setAuthSession({
+              ...latestMem,
+              firebaseIdToken: idToken
+            });
+          }
+        })
+        .catch(() => {});
+    });
+
+    return () => {
+      unsubscribe();
+      unsubToken();
+    };
   }, []);
 
   const registerVerifiedCloudSession = useCallback(
@@ -1052,6 +1079,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         token: String(json.token),
         uid: String(json.uid || user.uid),
         firebaseEmail: String(json.email || userEmail),
+        firebaseIdToken: idToken,
         firebaseProof: String(json.firebaseProof),
         cloudDualVerified: true,
         issuedAtMs: Number(json.issuedAtMs || memSession.issuedAtMs),
@@ -1063,6 +1091,111 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         accountKey: resolvedAccountKey,
         accountName: resolvedAccountName,
         accountEmail: String(json.email || userEmail)
+      });
+    },
+    [registerVerifiedCloudSession]
+  );
+
+  // Direct 1-Step Firebase Verification ("مثل أول"): verifies Google / Firebase ID Token directly against approved admin list
+  const verifyDirectFirebaseUserWithServer = useCallback(
+    async (user: User, isNewUser = false): Promise<boolean> => {
+      if (isLoggingOutRef.current) return false;
+
+      if (user.isAnonymous) {
+        await signOut(auth).catch(() => {});
+        setCloudAuthIssue('email_unverified');
+        setAuthError('الدخول المجهول معطل. يلزم تسجيل الدخول عبر Google أو البريد الإلكتروني المعتمد.');
+        return false;
+      }
+
+      const userEmail = (user.email || '').trim().toLowerCase();
+      if (!user.emailVerified || !userEmail) {
+        await signOut(auth).catch(() => {});
+        setCloudAuthIssue('email_unverified');
+        setAuthError('يجب أن يكون البريد الإلكتروني لحساب Firebase موثقاً (يمكنك الدخول عبر Google مباشرة).');
+        return false;
+      }
+
+      let idToken = '';
+      try {
+        idToken = await user.getIdToken(true);
+      } catch (tokErr: any) {
+        setAuthError(tokErr?.message || 'تعذر الحصول على رمز التحقق من Firebase Auth.');
+        return false;
+      }
+
+      let res: Response;
+      try {
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const timeoutId = controller ? setTimeout(() => controller.abort(), 15_000) : null;
+        try {
+          res = await fetch('/api/auth/firebase-direct', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ idToken }),
+            ...(controller ? { signal: controller.signal } : {})
+          });
+        } finally {
+          if (timeoutId) clearTimeout(timeoutId);
+        }
+      } catch {
+        setAuthError('تعذر الاتصال بخادم التحقق الخلفي. يرجى التحقق من اتصال الإنترنت ثم إعادة المحاولة.');
+        return false;
+      }
+
+      const json = await res.json().catch(() => null);
+      if (
+        !res.ok ||
+        !json?.success ||
+        !json?.token ||
+        !json?.firebaseProof ||
+        !isValidAdminAccountKey(json?.accountKey)
+      ) {
+        const code = String(json?.errorCode || '');
+        if (code === 'FIREBASE_EMAIL_NOT_AUTHORIZED') {
+          setCloudAuthIssue('email_mismatch');
+          await signOut(auth).catch(() => {});
+        } else if (code === 'EMAIL_NOT_VERIFIED') {
+          setCloudAuthIssue('email_unverified');
+          await signOut(auth).catch(() => {});
+        }
+        setAuthError(
+          json?.message
+            ? String(json.message)
+            : `تعذر التحقق من الصلاحية عبر الخادم (HTTP ${res.status}).`
+        );
+        return false;
+      }
+
+      const accountKey = json.accountKey as AdminAccountKey;
+      const accountName = String(json.accountName || 'مدير النظام').trim();
+      const verifiedEmail = String(json.email || userEmail).trim().toLowerCase();
+      const issuedAtMs = Number(json.issuedAtMs || Date.now());
+      const expiresAtMs = Number(json.expiresAtMs || issuedAtMs + 24 * 60 * 60 * 1000);
+
+      setAuthSession({
+        token: String(json.token),
+        role: 'owner',
+        accountKey,
+        accountId: String(json.accountId || accountKey),
+        accountName,
+        identifier: verifiedEmail,
+        expectedEmail: verifiedEmail,
+        firebaseEmail: verifiedEmail,
+        firebaseIdToken: idToken,
+        firebaseProof: String(json.firebaseProof),
+        cloudDualVerified: true,
+        cloudAuthMode: 'firebase_client_auth',
+        uid: String(json.uid || user.uid),
+        issuedAtMs,
+        expiresAtMs
+      });
+
+      return await registerVerifiedCloudSession(user, String(json.firebaseProof), 'owner', {
+        isNewUser,
+        accountKey,
+        accountName,
+        accountEmail: verifiedEmail
       });
     },
     [registerVerifiedCloudSession]
@@ -1200,6 +1333,90 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
     return error?.message || 'تعذر بدء جلسة المصادقة السحابية عبر Firebase Auth.';
   }, []);
+
+  const signInDirectWithGoogle = useCallback(async (): Promise<boolean> => {
+    if (logoutPromiseRef.current) {
+      await logoutPromiseRef.current.catch(() => {});
+    }
+    isLoggingOutRef.current = false;
+    setAuthError(null);
+    setCloudAuthIssue('none');
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setAuthError('يلزم الاتصال بالإنترنت لإتمام تسجيل الدخول عبر Google.');
+      return false;
+    }
+
+    try {
+      const provider = new GoogleAuthProvider();
+      provider.setCustomParameters({ prompt: 'select_account' });
+      recordFirebaseAuthCall();
+      const cred = await signInWithPopup(auth, provider);
+      return await verifyDirectFirebaseUserWithServer(cred.user, false);
+    } catch (error: any) {
+      setAuthError(mapFirebaseSignInError(error));
+      return false;
+    }
+  }, [mapFirebaseSignInError, verifyDirectFirebaseUserWithServer]);
+
+  const signInDirectWithEmailPassword = useCallback(
+    async (email: string, password: string): Promise<boolean> => {
+      if (logoutPromiseRef.current) {
+        await logoutPromiseRef.current.catch(() => {});
+      }
+      isLoggingOutRef.current = false;
+      setAuthError(null);
+      setCloudAuthIssue('none');
+
+      const cleanEmail = email
+        .replace(/[\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '')
+        .trim()
+        .toLowerCase();
+      const cleanPass = password
+        .replace(/[\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '')
+        .trim();
+
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail) || !cleanPass) {
+        setAuthError('يرجى إدخال بريد إلكتروني صحيح وكلمة المرور.');
+        return false;
+      }
+
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        setAuthError('يلزم الاتصال بالإنترنت لإتمام المصادقة عبر Firebase Auth.');
+        return false;
+      }
+
+      try {
+        if (auth.currentUser && (auth.currentUser.email || '').trim().toLowerCase() !== cleanEmail) {
+          await signOut(auth).catch(() => {});
+        }
+        recordFirebaseAuthCall();
+        const cred = await signInWithEmailAndPassword(auth, cleanEmail, cleanPass);
+        return await verifyDirectFirebaseUserWithServer(cred.user, false);
+      } catch (error: any) {
+        setAuthError(mapFirebaseSignInError(error));
+        return false;
+      }
+    },
+    [mapFirebaseSignInError, verifyDirectFirebaseUserWithServer]
+  );
+
+  const continueWithCurrentFirebaseUser = useCallback(async (): Promise<boolean> => {
+    if (logoutPromiseRef.current) {
+      await logoutPromiseRef.current.catch(() => {});
+    }
+    isLoggingOutRef.current = false;
+    setAuthError(null);
+    setCloudAuthIssue('none');
+
+    const user = auth.currentUser;
+    if (!user || user.isAnonymous || !user.emailVerified || !user.email) {
+      setAuthError('لا توجد جلسة Firebase نشطة. يرجى تسجيل الدخول عبر Google أو البريد الإلكتروني.');
+      return false;
+    }
+
+    return await verifyDirectFirebaseUserWithServer(user, false);
+  }, [verifyDirectFirebaseUserWithServer]);
 
   const signInCloudWithGoogle = useCallback(async (): Promise<boolean> => {
     if (logoutPromiseRef.current) {
@@ -2820,6 +3037,9 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         cloudAuthIssue,
         needsInteractiveCloudSignIn,
         connectCloudWithPasswordSession,
+        signInDirectWithGoogle,
+        signInDirectWithEmailPassword,
+        continueWithCurrentFirebaseUser,
         signInCloudWithGoogle,
         signInCloudWithEmailPassword,
         logout,

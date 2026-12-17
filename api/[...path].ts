@@ -59,7 +59,8 @@ export default async function handler(req: any, res: any) {
     const app = await getApp();
     return app(req, res);
   } catch (err: any) {
-    console.error('[Vercel API Handler Error]', err?.message || err);
+    const safeCode = String(err?.code || err?.name || 'INTERNAL').replace(/[^a-zA-Z0-9_]/g, '').slice(0, 48);
+    console.error('[Vercel API Handler Error]', safeCode, err?.message || err);
     if (!res.headersSent) {
       res.statusCode = 500;
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
@@ -67,7 +68,8 @@ export default async function handler(req: any, res: any) {
         JSON.stringify({
           success: false,
           errorCode: 'VERCEL_HANDLER_ERROR',
-          message: 'تعذر تشغيل واجهة التحقق على الخادم. يرجى التحقق من متغيرات البيئة وإعدادات النشر.'
+          diagnosticCode: safeCode || 'INTERNAL',
+          message: `تعذر تشغيل واجهة التحقق على الخادم (${safeCode || 'INTERNAL'}). يرجى التحقق من متغيرات البيئة وإعدادات النشر.`
         })
       );
     }

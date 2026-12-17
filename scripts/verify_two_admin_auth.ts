@@ -617,7 +617,117 @@ async function runHttpTests() {
     });
     assert.equal(dupRes.status, 503);
 
-    console.log('[OK] [8/9] localStorage bypass blocked, distinct Admin attribution, optional custom_token intact, duplicate email fails closed');
+    // 8b. Direct 1-Step Firebase Auth (/api/auth/firebase-direct) + Stateless Cross-Container Fallback
+    // First test env-configured emails
+    delete process.env.TOPSTORE_ADMIN2_EMAIL;
+    const directEnvRes = await fetch(`${baseUrl}/api/auth/firebase-direct`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ idToken: validIdTok1 })
+    });
+    assert.equal(directEnvRes.status, 200);
+    const directEnv = await directEnvRes.json();
+    assert.equal(directEnv.success, true);
+    assert.equal(directEnv.accountKey, 'admin_1');
+    assert.equal(directEnv.email, ADMIN1_EMAIL);
+    assert.equal(directEnv.cloudDualVerified, true);
+
+    // Reject unknown 3rd email & unverified email in /api/auth/firebase-direct
+    const thirdEmailDirectTok = signFirebaseIdToken(x509Pair.privateKeyPem, x509Pair.kid, TEST_PROJECT_ID, {
+      sub: 'uid_third_person',
+      email: 'random_third_user@gmail.com',
+      email_verified: true
+    });
+    const thirdDirectRes = await fetch(`${baseUrl}/api/auth/firebase-direct`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ idToken: thirdEmailDirectTok })
+    });
+    assert.equal(thirdDirectRes.status, 403);
+    assert.equal((await thirdDirectRes.json()).errorCode, 'FIREBASE_EMAIL_NOT_AUTHORIZED');
+
+    const unverifiedDirectTok = signFirebaseIdToken(x509Pair.privateKeyPem, x509Pair.kid, TEST_PROJECT_ID, {
+      sub: 'uid_unverified',
+      email: ADMIN1_EMAIL,
+      email_verified: false
+    });
+    const unverifiedDirectRes = await fetch(`${baseUrl}/api/auth/firebase-direct`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ idToken: unverifiedDirectTok })
+    });
+    assert.equal(unverifiedDirectRes.status, 403);
+    assert.equal((await unverifiedDirectRes.json()).errorCode, 'EMAIL_NOT_VERIFIED');
+
+    // Cross-container stateless fallback: forged/different-container Bearer HMAC fails alone (401),
+    // succeeds when accompanied by cryptographically verified RS256 X-Firebase-Id-Token,
+    // and ALWAYS fails (401) once explicitly revoked via /api/auth/logout!
+    const otherContainerBearer = 'cross_container_payload.different_ephemeral_sig';
+    const failWithoutHeader = await fetch(`${baseUrl}/api/system/health`, {
+      headers: { Authorization: `Bearer ${otherContainerBearer}` }
+    });
+    assert.equal(failWithoutHeader.status, 401);
+
+    const passWithValidFirebaseId = await fetch(`${baseUrl}/api/system/health`, {
+      headers: {
+        Authorization: `Bearer ${otherContainerBearer}`,
+        'X-Firebase-Id-Token': validIdTok1
+      }
+    });
+    assert.equal(passWithValidFirebaseId.status, 200);
+
+    await fetch(`${baseUrl}/api/auth/logout`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${otherContainerBearer}` }
+    });
+    const failAfterLogout = await fetch(`${baseUrl}/api/system/health`, {
+      headers: {
+        Authorization: `Bearer ${otherContainerBearer}`,
+        'X-Firebase-Id-Token': validIdTok1
+      }
+    });
+    assert.equal(failAfterLogout.status, 401);
+
+    // Zero env vars fallback: resolves firestore.rules isAdmin1Email() -> m1193883q@gmail.com, ignores comment admin2@example.com
+    delete process.env.TOPSTORE_ADMIN1_IDENTIFIER;
+    delete process.env.TOPSTORE_ADMIN1_EMAIL;
+    delete process.env.TOPSTORE_ADMIN1_PASSWORD;
+    delete process.env.TOPSTORE_ADMIN2_IDENTIFIER;
+    delete process.env.TOPSTORE_ADMIN2_EMAIL;
+    delete process.env.TOPSTORE_ADMIN2_PASSWORD_HASH;
+
+    const zeroEnvPolicy = await (await fetch(`${baseUrl}/api/auth/policy`)).json();
+    assert.equal(zeroEnvPolicy.ready, false);
+    assert.equal(zeroEnvPolicy.directFirebaseAuthSupported, true);
+    assert.equal(zeroEnvPolicy.directAdminSlotsCount, 1);
+
+    const rulesAdmin1Tok = signFirebaseIdToken(x509Pair.privateKeyPem, x509Pair.kid, TEST_PROJECT_ID, {
+      sub: 'uid_rules_admin_1',
+      email: 'm1193883q@gmail.com',
+      email_verified: true
+    });
+    const zeroEnvLoginRes = await fetch(`${baseUrl}/api/auth/firebase-direct`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ idToken: rulesAdmin1Tok })
+    });
+    assert.equal(zeroEnvLoginRes.status, 200);
+    assert.equal((await zeroEnvLoginRes.json()).accountKey, 'admin_1');
+
+    // Ensure commented example email in firestore.rules is NEVER accepted
+    const commentTrapTok = signFirebaseIdToken(x509Pair.privateKeyPem, x509Pair.kid, TEST_PROJECT_ID, {
+      sub: 'uid_comment_trap',
+      email: 'admin2@example.com',
+      email_verified: true
+    });
+    const commentTrapRes = await fetch(`${baseUrl}/api/auth/firebase-direct`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ idToken: commentTrapTok })
+    });
+    assert.equal(commentTrapRes.status, 403);
+
+    console.log('[OK] [8/9] localStorage bypass blocked, direct 1-step Firebase Auth + stateless fallback + zero-env firestore.rules allowlist verified');
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     fs.rmSync(tmpDataDir, { recursive: true, force: true });

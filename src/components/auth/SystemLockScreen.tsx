@@ -11,7 +11,8 @@ import {
   UserCheck,
   Mail,
   ArrowRight,
-  CheckCircle2
+  CheckCircle2,
+  LogIn
 } from 'lucide-react';
 import { PWAInstallButton } from '../common/PWAInstallButton';
 import { useFirebase } from '../../firebase/FirebaseContext';
@@ -32,13 +33,18 @@ interface AuthPolicyStatus {
   duplicateIdentifier?: boolean;
   missingSlots?: string[];
   cloudAuthMethod?: string;
+  directFirebaseAuthSupported?: boolean;
 }
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) => {
   const {
+    currentUser,
     connectCloudWithPasswordSession,
+    signInDirectWithGoogle,
+    signInDirectWithEmailPassword,
+    continueWithCurrentFirebaseUser,
     signInCloudWithGoogle,
     signInCloudWithEmailPassword,
     logout,
@@ -46,7 +52,14 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) 
     cloudAuthIssue
   } = useFirebase();
 
-  const [step, setStep] = useState<'credentials' | 'cloud_auth'>('credentials');
+  const [authView, setAuthView] = useState<'direct' | 'credentials' | 'cloud_auth'>('direct');
+
+  // Direct 1-step state ("مثل أول")
+  const [directEmail, setDirectEmail] = useState('');
+  const [directPassword, setDirectPassword] = useState('');
+  const [showDirectPassword, setShowDirectPassword] = useState(false);
+
+  // Optional Server Credentials 2-step state (shown only if env credentials are configured)
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -65,6 +78,7 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) 
   const [errorMsg, setErrorMsg] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [policyStatus, setPolicyStatus] = useState<AuthPolicyStatus | null>(null);
+  const [policyError, setPolicyError] = useState<string | null>(null);
 
   useEffect(() => {
     if (authError) {
@@ -74,16 +88,14 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) 
 
   useEffect(() => {
     if (
-      step === 'cloud_auth' &&
+      authView === 'cloud_auth' &&
       (cloudAuthIssue === 'provider_disabled' ||
         cloudAuthIssue === 'email_mismatch' ||
         cloudAuthIssue === 'popup_blocked')
     ) {
       setShowEmailForm(true);
     }
-  }, [cloudAuthIssue, step]);
-
-  const [policyError, setPolicyError] = useState<string | null>(null);
+  }, [cloudAuthIssue, authView]);
 
   useEffect(() => {
     let active = true;
@@ -103,7 +115,8 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) 
             ready: Boolean(json.ready),
             duplicateIdentifier: Boolean(json.duplicateIdentifier),
             missingSlots: Array.isArray(json.missingSlots) ? json.missingSlots : [],
-            cloudAuthMethod: typeof json.cloudAuthMethod === 'string' ? json.cloudAuthMethod : undefined
+            cloudAuthMethod: typeof json.cloudAuthMethod === 'string' ? json.cloudAuthMethod : undefined,
+            directFirebaseAuthSupported: Boolean(json.directFirebaseAuthSupported)
           });
         } else {
           setPolicyError(
@@ -122,6 +135,37 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) 
       active = false;
     };
   }, []);
+
+  const handleContinueSavedUser = async () => {
+    setErrorMsg('');
+    setIsSubmitting(true);
+    const ok = await continueWithCurrentFirebaseUser();
+    setIsSubmitting(false);
+    if (ok) {
+      onUnlock();
+    }
+  };
+
+  const handleDirectGoogleLogin = async () => {
+    setErrorMsg('');
+    setIsSubmitting(true);
+    const ok = await signInDirectWithGoogle();
+    setIsSubmitting(false);
+    if (ok) {
+      onUnlock();
+    }
+  };
+
+  const handleDirectEmailLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg('');
+    setIsSubmitting(true);
+    const ok = await signInDirectWithEmailPassword(directEmail, directPassword);
+    setIsSubmitting(false);
+    if (ok) {
+      onUnlock();
+    }
+  };
 
   const handleStep1Submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -207,7 +251,7 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) 
           serverMsg
             ? String(serverMsg)
             : !res.ok
-            ? `تعذر الوصول إلى واجهة التحقق على الخادم (HTTP ${res.status}). يرجى التأكد من تفعيل مسارات /api وإعدادات البيئة.`
+            ? `تعذر الوصول إلى واجهة التحقق على الخادم (HTTP ${res.status}).`
             : 'تعذر التحقق من بيانات الحساب عبر الخادم. تأكد من المعرّف وكلمة المرور.'
         );
         return;
@@ -272,11 +316,9 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) 
       });
       setFirebaseEmail(expectedEmail || candidateEmail);
       setFirebasePassword('');
-      setStep('cloud_auth');
+      setAuthView('cloud_auth');
       return;
     }
-
-    // authError (if any) is synced automatically via useEffect([authError]) without stale closure overwrite
   };
 
   const handleGoogleDualAuth = async () => {
@@ -301,7 +343,7 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) 
     }
   };
 
-  const handleBackToCredentials = async () => {
+  const handleBackToDirect = async () => {
     setErrorMsg('');
     const currentMem = getAuthSession();
     if (currentMem?.token) {
@@ -314,8 +356,13 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) 
     setVerifiedStep1(null);
     setFirebasePassword('');
     setShowEmailForm(false);
-    setStep('credentials');
+    setAuthView('direct');
   };
+
+  const savedCloudUserEmail =
+    currentUser && !currentUser.isAnonymous && currentUser.emailVerified && currentUser.email
+      ? currentUser.email.trim()
+      : null;
 
   return (
     <div
@@ -350,30 +397,16 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) 
               </div>
               <div className="text-right min-w-0">
                 <div className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
-                  <span>تزامن سحابي فوري بتحقق مزدوج</span>
+                  <span>تزامن سحابي فوري</span>
                   <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
                 </div>
                 <p className="text-[11px] text-slate-500 truncate">
-                  دخول محصور لحسابين إداريين معتمدين فقط بصلاحيات كاملة
+                  دخول مباشر للحسابات الإدارية المعتمدة عبر Firebase
                 </p>
               </div>
             </div>
             <PWAInstallButton />
           </div>
-
-          {policyStatus && !policyStatus.ready && (
-            <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl flex items-start gap-2 text-xs text-rose-800">
-              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600" />
-              <div className="leading-relaxed">
-                <span className="font-bold block">إعدادات الحسابات الإدارية على الخادم غير مكتملة</span>
-                <span className="text-[11px] text-rose-700">
-                  {policyStatus.duplicateIdentifier
-                    ? 'يوجد تعارض في معرّفات أو عناوين البريد الخاصة بالحسابين الإداريين في متغيرات البيئة.'
-                    : 'يجب ضبط متغيرات البيئة الخاصة بالحسابين الإداريين (Admin 1 و Admin 2) قبل تفعيل الدخول.'}
-                </span>
-              </div>
-            </div>
-          )}
 
           {!policyStatus && policyError && (
             <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl flex items-start gap-2 text-xs text-rose-800">
@@ -385,10 +418,169 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) 
             </div>
           )}
 
-          {step === 'credentials' ? (
+          {authView === 'direct' && (
+            <div className="space-y-4">
+              {savedCloudUserEmail && (
+                <button
+                  type="button"
+                  onClick={() => void handleContinueSavedUser()}
+                  disabled={isSubmitting}
+                  className="w-full py-3.5 px-4 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-bold shadow-md transition-all cursor-pointer flex items-center justify-center gap-2 disabled:opacity-70"
+                >
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span className="truncate">المتابعة كـ {savedCloudUserEmail}</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => void handleDirectGoogleLogin()}
+                disabled={isSubmitting}
+                className="w-full py-3.5 px-4 rounded-2xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-bold shadow-lg transition-all cursor-pointer flex items-center justify-center gap-2.5 disabled:opacity-70"
+              >
+                {isSubmitting ? (
+                  <>
+                    <RefreshCw className="w-4 h-4 animate-spin" />
+                    <span>جارٍ تسجيل الدخول والمزامنة...</span>
+                  </>
+                ) : (
+                  <>
+                    <ShieldCheck className="w-4 h-4 text-amber-400" />
+                    <span>تسجيل الدخول عبر حساب Google</span>
+                  </>
+                )}
+              </button>
+
+              {cloudAuthIssue === 'unauthorized_domain' && typeof window !== 'undefined' && (
+                <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-[11px] text-amber-900 leading-relaxed">
+                  <span className="font-bold block mb-0.5">إجراء مطلوب في Firebase Console:</span>
+                  أضف النطاق <span className="font-mono font-bold" dir="ltr">{window.location.hostname}</span> إلى{' '}
+                  <span className="font-mono" dir="ltr">Authentication → Settings → Authorized domains</span>.
+                </div>
+              )}
+
+              <div className="relative flex items-center py-1">
+                <div className="flex-grow border-t border-slate-200"></div>
+                <span className="shrink mx-3 text-[11px] font-bold text-slate-400">
+                  أو بالبريد الإلكتروني وكلمة المرور
+                </span>
+                <div className="flex-grow border-t border-slate-200"></div>
+              </div>
+
+              <form onSubmit={handleDirectEmailLogin} className="space-y-3.5">
+                <div className="space-y-1.5">
+                  <label className="text-xs font-bold text-slate-700 block">
+                    البريد الإلكتروني
+                  </label>
+                  <div className="relative">
+                    <div className="absolute right-3.5 top-3.5 text-slate-400">
+                      <Mail className="w-4 h-4" />
+                    </div>
+                    <input
+                      type="email"
+                      dir="ltr"
+                      required
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      autoComplete="email"
+                      placeholder="admin@gmail.com"
+                      value={directEmail}
+                      onChange={(e) => {
+                        setDirectEmail(e.target.value);
+                        if (errorMsg) setErrorMsg('');
+                      }}
+                      className="w-full pr-10 pl-4 py-3 text-sm rounded-xl border border-slate-200 bg-slate-50/50 focus:bg-white focus:border-amber-500 focus:ring-2 focus:ring-amber-100 text-slate-800 transition-all font-mono text-left"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-bold text-slate-700 block">
+                    كلمة المرور
+                  </label>
+                  <div className="relative">
+                    <div className="absolute right-3.5 top-3.5 text-slate-400">
+                      <KeyRound className="w-4 h-4" />
+                    </div>
+                    <input
+                      type={showDirectPassword ? 'text' : 'password'}
+                      dir="ltr"
+                      required
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      autoComplete="current-password"
+                      placeholder="أدخل كلمة المرور..."
+                      value={directPassword}
+                      onChange={(e) => {
+                        setDirectPassword(e.target.value);
+                        if (errorMsg) setErrorMsg('');
+                      }}
+                      className={`w-full pr-10 pl-11 py-3 text-sm rounded-xl border bg-slate-50/50 focus:bg-white transition-all font-mono tracking-wider text-left placeholder:text-right ${
+                        errorMsg
+                          ? 'border-rose-400 focus:border-rose-500 focus:ring-2 focus:ring-rose-100 text-rose-900'
+                          : 'border-slate-200 focus:border-amber-500 focus:ring-2 focus:ring-amber-100 text-slate-800'
+                      }`}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowDirectPassword(!showDirectPassword)}
+                      className="absolute left-3.5 top-3.5 text-slate-400 hover:text-slate-600 cursor-pointer p-0.5"
+                      title={showDirectPassword ? 'إخفاء كلمة المرور' : 'إظهار كلمة المرور'}
+                    >
+                      {showDirectPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                </div>
+
+                {errorMsg && (
+                  <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl flex items-start gap-2 text-xs text-rose-700 font-bold">
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600" />
+                    <span className="leading-relaxed">{errorMsg}</span>
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={isSubmitting}
+                  className="w-full py-3.5 px-4 rounded-2xl bg-gradient-to-r from-amber-500 via-amber-600 to-amber-500 hover:from-amber-600 hover:to-amber-600 text-white text-sm font-bold shadow-lg shadow-amber-500/25 transition-all transform active:scale-[0.99] cursor-pointer flex items-center justify-center gap-2 disabled:opacity-75"
+                >
+                  {isSubmitting ? (
+                    <>
+                      <RefreshCw className="w-4 h-4 animate-spin" />
+                      <span>جارٍ الدخول والمزامنة...</span>
+                    </>
+                  ) : (
+                    <>
+                      <LogIn className="w-4 h-4" />
+                      <span>دخول النظام ومزامنة أحدث البيانات</span>
+                    </>
+                  )}
+                </button>
+              </form>
+
+              {policyStatus?.ready && (
+                <div className="pt-1 text-center">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setErrorMsg('');
+                      setAuthView('credentials');
+                    }}
+                    className="text-[11px] font-bold text-slate-500 hover:text-amber-700 cursor-pointer py-1"
+                  >
+                    أو الدخول بكلمة مرور الحساب الإداري على الخادم
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {authView === 'credentials' && (
             <form onSubmit={handleStep1Submit} className="space-y-4">
               <div className="p-2.5 bg-slate-50 border border-slate-200/80 rounded-xl text-[11px] text-slate-600 font-medium text-center">
-                الخطوة 1 من 2: التحقق من معرّف الحساب وكلمة المرور على الخادم (يمنع إنشاء حساب ثالث).
+                الدخول عبر كلمة مرور الحساب الإداري المهيأة على الخادم
               </div>
 
               <div className="space-y-1.5">
@@ -471,16 +663,6 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) 
                 )}
               </div>
 
-              <div className="p-3 bg-amber-50/70 border border-amber-200/60 rounded-xl flex items-start gap-2.5 text-xs text-amber-950">
-                <Lock className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-                <div className="leading-relaxed">
-                  <span className="font-bold block text-slate-800">حماية وتفويض مزدوج صارم</span>
-                  <span className="text-[11px] text-slate-600">
-                    يتم التحقق من بيانات الحساب عبر الخادم ثم توثيق الهوية السحابية عبر Firebase لحماية جميع السجلات.
-                  </span>
-                </div>
-              </div>
-
               <button
                 type="submit"
                 disabled={isSubmitting}
@@ -493,13 +675,28 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) 
                   </>
                 ) : (
                   <>
-                    <ShieldCheck className="w-4 h-4" />
+                    <Lock className="w-4 h-4" />
                     <span>دخول النظام ومزامنة أحدث البيانات</span>
                   </>
                 )}
               </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setErrorMsg('');
+                  setAuthView('direct');
+                }}
+                disabled={isSubmitting}
+                className="w-full py-2 px-3 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-600 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <ArrowRight className="w-3.5 h-3.5" />
+                <span>العودة للدخول المباشر (Google / البريد)</span>
+              </button>
             </form>
-          ) : (
+          )}
+
+          {authView === 'cloud_auth' && (
             <div className="space-y-4">
               <div className="p-3.5 bg-emerald-50 border border-emerald-200 rounded-2xl space-y-1">
                 <div className="flex items-center gap-2 text-xs font-bold text-emerald-900">
@@ -513,36 +710,10 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) 
                 )}
               </div>
 
-              <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-700 leading-relaxed">
-                <span className="font-bold block text-slate-900 mb-0.5">
-                  الخطوة 2 من 2: تأكيد الهوية السحابية (Firebase Auth)
-                </span>
-                <span className="text-[11px] text-slate-600">
-                  يرجى المصادقة بالبريد الإلكتروني الإداري المعتمد نفسه عبر Google أو البريد وكلمة المرور لتفعيل المزامنة الآمنة.
-                </span>
-              </div>
-
               {errorMsg && (
                 <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl flex items-start gap-2 text-xs text-rose-700 font-bold">
                   <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600" />
                   <span className="leading-relaxed">{errorMsg}</span>
-                </div>
-              )}
-
-              {cloudAuthIssue === 'unauthorized_domain' && typeof window !== 'undefined' && (
-                <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-[11px] text-amber-900 leading-relaxed">
-                  <span className="font-bold block mb-0.5">إجراء مطلوب في Firebase Console:</span>
-                  أضف النطاق <span className="font-mono font-bold" dir="ltr">{window.location.hostname}</span> إلى{' '}
-                  <span className="font-mono" dir="ltr">Authentication → Settings → Authorized domains</span>.
-                </div>
-              )}
-
-              {cloudAuthIssue === 'email_missing_on_server' && (
-                <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-[11px] text-amber-900 leading-relaxed">
-                  <span className="font-bold block mb-0.5">إجراء مطلوب في إعدادات الخادم (Secrets):</span>
-                  اضبط البريد السحابي للحساب عبر{' '}
-                  <span className="font-mono" dir="ltr">TOPSTORE_ADMIN1_EMAIL</span> أو{' '}
-                  <span className="font-mono" dir="ltr">TOPSTORE_ADMIN2_EMAIL</span> لربط الحساب بالتحقق المزدوج.
                 </div>
               )}
 
@@ -641,12 +812,12 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) 
 
               <button
                 type="button"
-                onClick={() => void handleBackToCredentials()}
+                onClick={() => void handleBackToDirect()}
                 disabled={isSubmitting}
                 className="w-full py-2 px-3 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-600 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
               >
                 <ArrowRight className="w-3.5 h-3.5" />
-                <span>العودة وتغيير الحساب الإداري</span>
+                <span>العودة لصفحة الدخول الرئيسية</span>
               </button>
             </div>
           )}
