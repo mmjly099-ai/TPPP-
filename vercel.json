@@ -1,11 +1,11 @@
 {
   "functions": {
-    "api/[...path].ts": {
+    "api/index.ts": {
       "includeFiles": "src/data/**"
     }
   },
   "rewrites": [
-    { "source": "/api/(.*)", "destination": "/api/[...path]?__ts_path=$1" },
+    { "source": "/api/(.*)", "destination": "/api/index?__ts_path=$1" },
     { "source": "/((?!api/).*)", "destination": "/index.html" }
   ]
 }
