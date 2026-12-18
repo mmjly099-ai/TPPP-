@@ -14,10 +14,14 @@ const APPROVED_OWNER_EMAILS = new Set([PRIMARY_OWNER_EMAIL, 'm1193883q@gmail.com
 const FIREBASE_PROJECT_ID = 'ai-studio-applet-webapp-ff5f6';
 const VALID_ROLES = new Set(['owner', 'manager', 'accountant', 'cashier', 'viewer']);
 
-// Ephemeral HMAC signing key if SESSION_SECRET env var is not configured
+const SESSION_COOKIE_NAME = 'topstore_session';
+const SESSION_MAX_AGE_SEC = 365 * 24 * 60 * 60;
+
+// Deterministic fallback derived from server-side verifier when SESSION_SECRET env var is unset
+// so persistent sessions survive server restarts cleanly
 const SIGNING_SECRET =
   (process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim()) ||
-  crypto.randomBytes(32).toString('hex');
+  crypto.createHmac('sha256', DEFAULT_PASSWORD_SCRYPT_HEX).update('TOP_STORE_SESSION_KEY_V1').digest('hex');
 
 const revokedTokens = new Set<string>();
 const loginRateLimiter = new Map<string, { count: number; resetAt: number }>();
@@ -102,7 +106,7 @@ function deriveFirestoreProof(): string {
 
 function issueSignedSessionToken(role: string): { token: string; issuedAtMs: number; expiresAtMs: number } {
   const issuedAtMs = Date.now();
-  const expiresAtMs = issuedAtMs + 24 * 60 * 60 * 1000;
+  const expiresAtMs = issuedAtMs + SESSION_MAX_AGE_SEC * 1000;
   const nonce = crypto.randomBytes(12).toString('hex');
   const payloadObj = { role, iat: issuedAtMs, exp: expiresAtMs, nonce };
   const payloadB64 = Buffer.from(JSON.stringify(payloadObj), 'utf8').toString('base64url');
@@ -233,6 +237,59 @@ function extractBearerToken(req: express.Request): string | undefined {
   return undefined;
 }
 
+function extractCookieToken(req: express.Request): string | undefined {
+  const raw = req.headers.cookie;
+  if (!raw || typeof raw !== 'string') return undefined;
+  const parts = raw.split(';');
+  for (const part of parts) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    if (key === SESSION_COOKIE_NAME) {
+      try {
+        return decodeURIComponent(part.slice(idx + 1).trim());
+      } catch {
+        return part.slice(idx + 1).trim();
+      }
+    }
+  }
+  return undefined;
+}
+
+function isRequestHttps(req: express.Request): boolean {
+  const xfProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  return xfProto === 'https' || req.secure || Boolean(process.env.VERCEL);
+}
+
+function buildSessionCookieHeader(req: express.Request, value: string, maxAgeSec: number): string {
+  const attrs = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(value)}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${maxAgeSec}`
+  ];
+  if (isRequestHttps(req)) {
+    attrs.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    attrs.push('SameSite=Lax');
+  }
+  return attrs.join('; ');
+}
+
+function isCookieCsrfSafe(req: express.Request): boolean {
+  const method = (req.method || 'GET').toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return true;
+  if (req.headers['x-requested-with']) return true;
+  const origin = String(req.headers.origin || '').trim();
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+  if (!origin || !host) return false;
+  try {
+    return new URL(origin).host === host;
+  } catch {
+    return false;
+  }
+}
+
 function extractFirebaseTokenHeader(req: express.Request): string | undefined {
   const raw = req.headers['x-firebase-id-token'];
   if (typeof raw === 'string' && raw.trim().length > 0) {
@@ -243,11 +300,19 @@ function extractFirebaseTokenHeader(req: express.Request): string | undefined {
 
 async function resolveRequestAuth(
   req: express.Request
-): Promise<{ valid: boolean; role?: string; exp?: number; email?: string }> {
+): Promise<{ valid: boolean; role?: string; exp?: number; email?: string; token?: string; viaCookie?: boolean }> {
   const bearer = extractBearerToken(req);
   const hmacCheck = verifySignedSessionToken(bearer);
   if (hmacCheck.valid) {
-    return hmacCheck;
+    return { ...hmacCheck, token: bearer, viaCookie: false };
+  }
+
+  const cookieToken = extractCookieToken(req);
+  if (cookieToken) {
+    const cookieCheck = verifySignedSessionToken(cookieToken);
+    if (cookieCheck.valid && isCookieCsrfSafe(req)) {
+      return { ...cookieCheck, token: cookieToken, viaCookie: true };
+    }
   }
 
   const fbHeader = extractFirebaseTokenHeader(req);
@@ -372,6 +437,8 @@ export async function createTopStoreApiApp(options?: { skipFrontend?: boolean })
     const session = issueSignedSessionToken(assignedRole);
     const firebaseProof = deriveFirestoreProof();
 
+    res.setHeader('Set-Cookie', buildSessionCookieHeader(req, session.token, SESSION_MAX_AGE_SEC));
+
     return res.json({
       success: true,
       token: session.token,
@@ -389,22 +456,28 @@ export async function createTopStoreApiApp(options?: { skipFrontend?: boolean })
     if (!check.valid) {
       return res.status(401).json({ success: false });
     }
+    const token = check.token || extractBearerToken(req) || extractCookieToken(req);
+    const firebaseProof = deriveFirestoreProof();
     return res.json({
       success: true,
-      role: check.role,
+      token,
+      role: check.role || 'owner',
       approvedEmail: PRIMARY_OWNER_EMAIL,
-      expiresAtMs: check.exp
+      firebaseProof,
+      issuedAtMs: Date.now(),
+      expiresAtMs: check.exp || Date.now() + SESSION_MAX_AGE_SEC * 1000
     });
   });
 
   app.post('/api/auth/logout', (req, res) => {
-    const token = extractBearerToken(req);
+    const token = extractBearerToken(req) || extractCookieToken(req);
     if (token) {
       revokedTokens.add(token);
       if (revokedTokens.size > 5000) {
         revokedTokens.clear();
       }
     }
+    res.setHeader('Set-Cookie', buildSessionCookieHeader(req, '', 0));
     return res.json({ success: true });
   });
 

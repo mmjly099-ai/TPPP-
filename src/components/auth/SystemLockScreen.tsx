@@ -53,7 +53,11 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) 
       try {
         res = await fetch('/api/auth/login', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'TopStore'
+          },
           body: JSON.stringify({
             password: trimmed,
             role: 'owner'
@@ -161,7 +165,7 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) 
                   <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
                 </div>
                 <p className="text-[11px] text-slate-500 truncate">
-                  لا يتطلب أي حساب خارجي أو خطوات إضافية
+                  تسجيل الدخول مرة واحدة فقط على هذا الجهاز
                 </p>
               </div>
             </div>

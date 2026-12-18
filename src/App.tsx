@@ -29,7 +29,7 @@ import { SystemLockScreen } from './components/auth/SystemLockScreen';
 import { OfflineIndicator } from './components/common/OfflineIndicator';
 import { ErrorBoundary } from './components/common/ErrorBoundary';
 import { FIRESTORE_QUOTA_UPGRADE_URL } from './firebase/errors';
-import { getActiveActorInfo, getAuthHeaders, getAuthSession, isValidAdminSession } from './utils/authSession';
+import { getActiveActorInfo, getAuthHeaders, getAuthSession, isValidAdminSession, setAuthSession } from './utils/authSession';
 import { setActiveTelemetryScreen } from './utils/firestoreMetrics';
 
 // Modals
@@ -112,8 +112,51 @@ const MainApp: React.FC = () => {
     setActiveTelemetryScreen(activeTab);
   }, [activeTab]);
 
-  // System password lock state - Verified server-side on every login/visit
+  // System password lock state - Restored silently from persistent HttpOnly session cookie on app load
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
+  const [isCheckingSession, setIsCheckingSession] = useState<boolean>(true);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch('/api/auth/verify', {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'TopStore',
+            ...getAuthHeaders()
+          }
+        });
+        if (!cancelled && res.ok) {
+          const json = await res.json().catch(() => null);
+          if (json?.success && json?.token && json?.firebaseProof) {
+            setAuthSession({
+              token: String(json.token),
+              role: 'owner',
+              firebaseProof: String(json.firebaseProof),
+              issuedAtMs: Number(json.issuedAtMs || Date.now()),
+              expiresAtMs: Number(json.expiresAtMs || Date.now() + 365 * 24 * 60 * 60 * 1000),
+              accountKey: 'admin_1',
+              accountName: 'مالك المتجر'
+            });
+            setIsAuthenticated(true);
+            void syncWithServer();
+          }
+        }
+      } catch {
+        // Offline or unreachable verification server -> fall back to lock screen
+      } finally {
+        if (!cancelled) {
+          setIsCheckingSession(false);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const handleLogout = (revokeCloudSession: boolean = false) => {
     if (isAuthenticated) {
@@ -133,33 +176,18 @@ const MainApp: React.FC = () => {
     } catch (e) {
       console.warn('Error clearing auth session', e);
     }
-    void fetch('/api/auth/logout', { method: 'POST', headers: getAuthHeaders() }).catch(() => {});
+    void fetch('/api/auth/logout', {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'X-Requested-With': 'TopStore',
+        ...getAuthHeaders()
+      }
+    }).catch(() => {});
     void logoutFirebase({ revokeCloudSession });
     setAllowVerifiedOfflineView(false);
     setIsAuthenticated(false);
   };
-
-  // Auto-lock after 15 minutes of inactivity for security across laptops and mobile phones
-  useEffect(() => {
-    if (!isAuthenticated) return;
-
-    let timeoutId: any = null;
-    const resetTimer = () => {
-      if (timeoutId) clearTimeout(timeoutId);
-      timeoutId = setTimeout(() => {
-        handleLogout();
-      }, 15 * 60 * 1000); // 15 minutes
-    };
-
-    const events = ['mousedown', 'mousemove', 'keypress', 'scroll', 'touchstart', 'click'];
-    events.forEach(evt => window.addEventListener(evt, resetTimer, { passive: true }));
-    resetTimer();
-
-    return () => {
-      if (timeoutId) clearTimeout(timeoutId);
-      events.forEach(evt => window.removeEventListener(evt, resetTimer));
-    };
-  }, [isAuthenticated]);
 
   // Mobile Bottom Sheets
   const [isMobileQuickActionsOpen, setIsMobileQuickActionsOpen] = useState(false);
@@ -237,7 +265,21 @@ const MainApp: React.FC = () => {
     setIsTransferOpen(true);
   };
 
-  // Lock Screen Check — strictly requires valid server-issued 2-admin in-memory session
+  if (isCheckingSession) {
+    return (
+      <div
+        className="fixed inset-0 z-50 bg-gradient-to-br from-slate-900 via-slate-800 to-amber-950 flex items-center justify-center p-4"
+        dir="rtl"
+      >
+        <div className="w-full max-w-xs bg-white rounded-3xl shadow-2xl p-6 text-center space-y-3 border border-amber-500/20">
+          <div className="w-10 h-10 mx-auto rounded-full border-3 border-amber-500 border-t-transparent animate-spin" />
+          <p className="text-xs font-bold text-slate-700">جارٍ استعادة الجلسة...</p>
+        </div>
+      </div>
+    );
+  }
+
+  // Lock Screen Check — strictly requires valid server-issued in-memory session (restored automatically from HttpOnly cookie)
   if (!isAuthenticated || !isValidAdminSession(getAuthSession())) {
     return (
       <SystemLockScreen
