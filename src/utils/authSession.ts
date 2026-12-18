@@ -31,7 +31,7 @@ const listeners = new Set<(session: InMemoryAuthSession | null) => void>();
 export function getAdminAccountFallbackLabel(accountKey?: AdminAccountKey | string | null): string {
   switch (accountKey) {
     case 'admin_1':
-      return `مالك المتجر (${APPROVED_OWNER_EMAIL})`;
+      return 'مالك المتجر';
     case 'admin_2':
       return 'حساب المالك الاحتياطي';
     default:
@@ -121,7 +121,7 @@ export function getActiveActorInfo(): ActiveActorInfo {
   const roleLabel = getRoleArabicLabel(role);
   const accountKey: AdminAccountKey | undefined =
     session?.accountKey || (role === 'owner' ? 'admin_1' : undefined);
-  const identifier = session?.identifier || APPROVED_OWNER_EMAIL;
+  const identifier = session?.identifier;
   const actorName = session?.accountName || (accountKey ? getAdminAccountFallbackLabel(accountKey) : roleLabel);
   const device = getOrCreateCurrentDevice();
 

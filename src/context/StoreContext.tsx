@@ -2038,7 +2038,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     ]
   );
 
-  // Unified manual / fallback sync function
+  // Unified manual / fallback sync function (supports both Cloud Firestore and password-only server sync)
   const syncWithServer = React.useCallback(async () => {
     if (firebaseUser && sessionAuthorized) {
       await applyAndReconcileCloud();
@@ -2048,6 +2048,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (!authSess?.token) return;
     try {
       setIsSyncing(true);
+      setSyncStatus('loading');
+      setSyncError(null);
       const dev = getOrCreateCurrentDevice();
       const q = new URLSearchParams({
         deviceId: dev.deviceId,
@@ -2062,20 +2064,42 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         const json = await res.json();
         if (json.success && json.data?.tables) {
           const serverCleaned = sanitizeAndReconcileJournalEntries(json.data);
-          suppressCloudPushRef.current = true;
-          setData(serverCleaned);
+          const serverRev = Number(serverCleaned.cloudRevision || json.revision || 0);
+          const localRev = Number(dataRef.current?.cloudRevision || 0);
+
+          if (!localRev || serverRev >= localRev) {
+            suppressCloudPushRef.current = true;
+            baseSnapshotRef.current = serverCleaned;
+            prevStampedSnapshotRef.current = serverCleaned;
+            lastAppliedCloudRevRef.current = serverRev;
+            lastCloudSyncedFingerprintRef.current = getBusinessFingerprint(serverCleaned);
+            setData(serverCleaned);
+            writeSafeStoreToLocalStorage(STORAGE_KEY, serverCleaned);
+            setTimeout(() => {
+              suppressCloudPushRef.current = false;
+            }, 350);
+          } else {
+            // Keep newer local edits and sync them up to the server mirror
+            void persistLocalMirror(dataRef.current, localRev, { forceMirror: true });
+          }
+
+          setDataFreshnessState('server_mirror_fallback');
+          setHasInitializedFromCloud(true);
+          setSyncStatus('synced');
+          setRealtimeStatus('connected');
           setLastSyncTime(new Date().toLocaleTimeString('ar-YE'));
-          setTimeout(() => {
-            suppressCloudPushRef.current = false;
-          }, 300);
+          return;
         }
       }
+      setHasInitializedFromCloud(true);
+      setSyncStatus('connected');
     } catch {
+      setHasInitializedFromCloud(true);
       setSyncStatus('offline');
     } finally {
       setIsSyncing(false);
     }
-  }, [firebaseUser, sessionAuthorized, applyAndReconcileCloud]);
+  }, [firebaseUser, sessionAuthorized, applyAndReconcileCloud, getBusinessFingerprint, persistLocalMirror, writeSafeStoreToLocalStorage]);
 
   applyCloudRef.current = applyAndReconcileCloud;
 
@@ -2205,7 +2229,26 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       return;
     }
 
+    const hasPasswordSession = isValidAdminSession(getAuthSession());
     if (!firebaseAuthenticated && (!firebaseUser || !sessionAuthorized)) {
+      if (!hasPasswordSession) {
+        return;
+      }
+      if (!hasInitializedFromCloud || suppressCloudPushRef.current) {
+        prevStampedSnapshotRef.current = data;
+        return;
+      }
+      const fpLocal = getBusinessFingerprint(data);
+      if (fpLocal && fpLocal === lastCloudSyncedFingerprintRef.current) {
+        prevStampedSnapshotRef.current = data;
+        return;
+      }
+      const nextRev = Math.max(Date.now(), Number(data.cloudRevision || 0) + 1);
+      lastCloudSyncedFingerprintRef.current = fpLocal;
+      writeSafeStoreToLocalStorage(STORAGE_KEY, { ...data, cloudRevision: nextRev });
+      persistLocalMirror({ ...data, cloudRevision: nextRev }, nextRev, { forceMirror: true });
+      setSyncStatus('synced');
+      setLastSyncTime(new Date().toLocaleTimeString('ar-YE'));
       return;
     }
     if (!hasInitializedFromCloud) {

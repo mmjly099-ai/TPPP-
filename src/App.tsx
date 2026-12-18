@@ -244,6 +244,7 @@ const MainApp: React.FC = () => {
         onUnlock={() => {
           const actor = getActiveActorInfo();
           setIsAuthenticated(true);
+          void syncWithServer();
           addAuditLog(
             'LOGIN',
             'session',
@@ -263,6 +264,7 @@ const MainApp: React.FC = () => {
   // Once Firebase Auth succeeds, admins can ALWAYS access the dashboard even on a cold browser or quota outage,
   // while stale/local/mirror data is explicitly flagged as non-live.
   const hasVerifiedCloudCache = Number(data?.cloudRevision || 0) > 0;
+  const hasServerPasswordSession = isValidAdminSession(getAuthSession());
   const isOfflineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
   const isQuotaBlocked = syncStatus === 'quota_exceeded' || quotaExceeded;
   const isDbDegraded =
@@ -272,7 +274,7 @@ const MainApp: React.FC = () => {
     syncStatus === 'error' ||
     cloudDbStatus !== 'available';
   const canContinueLocally =
-    firebaseAuthenticated && (hasVerifiedCloudCache || isDbDegraded);
+    hasServerPasswordSession || (firebaseAuthenticated && (hasVerifiedCloudCache || isDbDegraded));
 
   if (!hasInitializedFromCloud && !allowVerifiedOfflineView && !canContinueLocally) {
     const failedLoad =
@@ -404,8 +406,8 @@ const MainApp: React.FC = () => {
       {/* Main Container with Mobile Bottom Nav Padding */}
       <main className="max-w-7xl w-full mx-auto px-3 sm:px-6 pt-3 pb-24 md:py-5 md:pb-8 space-y-4 md:space-y-5 flex-1">
 
-        {/* Explicit Data Freshness Warning Banner when not confirmed live from Cloud Firestore */}
-        {dataFreshnessState !== 'live_cloud' && (
+        {/* Explicit Data Freshness Banner (subtle for password-only server sync mode) */}
+        {dataFreshnessState !== 'live_cloud' && !(hasServerPasswordSession && !firebaseAuthenticated && dataFreshnessState === 'server_mirror_fallback') && (
           <div
             className={`rounded-2xl border px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs ${
               dataFreshnessState === 'empty_offline'
@@ -418,15 +420,15 @@ const MainApp: React.FC = () => {
             <div className="space-y-0.5">
               <div className="font-black">
                 {dataFreshnessState === 'server_mirror_fallback'
-                  ? 'وضع النسخة الاحتياطية للخادم — هذه البيانات من مرآة الخادم وليست قراءة حية مباشرة من Firestore'
+                  ? 'متزامن مع الخادم (وضع الدخول بكلمة المرور)'
                   : dataFreshnessState === 'empty_offline'
-                  ? 'وضع مؤقت دون بيانات سحابية — تعذر الوصول إلى Firestore في متصفح جديد (تم حجب الحصة أو انقطع الاتصال)'
-                  : 'وضع الاستمرارية المحلي (بيانات محلية غير مؤكدة سحابياً الآن)'}
+                  ? 'وضع مؤقت دون بيانات سحابية — اضغط تحديث لمحاولة الجلب من الخادم'
+                  : 'وضع الاستمرارية المحلي (بيانات محلية محفوظة على الجهاز)'}
               </div>
               <div className="text-[11px] opacity-90">
                 {isQuotaBlocked
-                  ? 'سبب التوقف السحابي: بلوغ الحصة اليومية المجانية لـ Firestore. العمليات الجديدة تُحفظ محلياً في قائمة الانتظار بأمان.'
-                  : syncError || cloudError || 'تأكد من عدم اعتماد الأرصدة النهائية حتى تعود حالة المزامنة الحية.'}
+                  ? 'سبب التوقف السحابي: بلوغ الحصة اليومية المجانية لـ Firestore. العمليات الجديدة تُحفظ محلياً وفي الخادم بأمان.'
+                  : syncError || cloudError || 'بياناتك محفوظة محلياً ومتزامنة مع الخادم تلقائياً.'}
                 {data.cloudRevision ? ` • آخر إصدار محفوظ: #${String(data.cloudRevision).slice(-8)}` : ''}
                 {lastConfirmedCloudSyncIso
                   ? ` • آخر تأكيد سحابي: ${new Date(lastConfirmedCloudSyncIso).toLocaleString('ar-YE')}`
@@ -440,14 +442,14 @@ const MainApp: React.FC = () => {
                 onClick={() => void syncWithServer()}
                 className="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold cursor-pointer"
               >
-                إعادة فحص السحابة
+                تحديث البيانات
               </button>
               <button
                 type="button"
                 onClick={() => setActiveTab('firebase-monitor')}
                 className="px-3 py-1.5 rounded-xl bg-white/80 hover:bg-white border border-current/25 text-[11px] font-bold cursor-pointer"
               >
-                التفاصيل والاستهلاك
+                المزامنة السحابية
               </button>
             </div>
           </div>

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState } from 'react';
 import {
   Lock,
   KeyRound,
@@ -7,14 +7,11 @@ import {
   ShieldCheck,
   Smartphone,
   RefreshCw,
-  AlertCircle,
-  UserCheck,
-  CheckCircle2,
-  Mail
+  AlertCircle
 } from 'lucide-react';
 import { PWAInstallButton } from '../common/PWAInstallButton';
 import { useFirebase } from '../../firebase/FirebaseContext';
-import { APPROVED_OWNER_EMAIL, isApprovedOwnerEmail, setAuthSession } from '../../utils/authSession';
+import { isApprovedOwnerEmail, setAuthSession } from '../../utils/authSession';
 import { SyncAuthRole } from '../../types';
 import topStoreLogo from '../../assets/logo';
 
@@ -24,44 +21,12 @@ interface SystemLockScreenProps {
 }
 
 export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) => {
-  const {
-    currentUser,
-    connectCloudWithPasswordSession,
-    signInWithGoogleOwner,
-    authError
-  } = useFirebase();
+  const { currentUser, connectCloudWithPasswordSession } = useFirebase();
 
   const [password, setPassword] = useState('');
-  const [selectedRole, setSelectedRole] = useState<SyncAuthRole>('owner');
   const [showPassword, setShowPassword] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [isLinkingGoogle, setIsLinkingGoogle] = useState(false);
-
-  const isOwnerGoogleVerified =
-    Boolean(currentUser) &&
-    !currentUser?.isAnonymous &&
-    isApprovedOwnerEmail(currentUser?.email) &&
-    currentUser?.emailVerified === true;
-
-  useEffect(() => {
-    if (authError) {
-      setErrorMsg(authError);
-    }
-  }, [authError]);
-
-  const handleLinkGoogleOwner = async () => {
-    setErrorMsg('');
-    setIsLinkingGoogle(true);
-    try {
-      const res = await signInWithGoogleOwner();
-      if (!res.ok && res.errorMessage) {
-        setErrorMsg(res.errorMessage);
-      }
-    } finally {
-      setIsLinkingGoogle(false);
-    }
-  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -76,7 +41,7 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) 
     }
 
     let token = '';
-    let role: SyncAuthRole = selectedRole;
+    let role: SyncAuthRole = 'owner';
     let firebaseProof = '';
     let issuedAtMs = Date.now();
     let expiresAtMs = issuedAtMs + 24 * 60 * 60 * 1000;
@@ -91,7 +56,7 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) 
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             password: trimmed,
-            role: selectedRole
+            role: 'owner'
           }),
           ...(controller ? { signal: controller.signal } : {})
         });
@@ -104,7 +69,7 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) 
 
       if (res.ok && json?.success && json?.token && json?.firebaseProof) {
         token = String(json.token);
-        role = (json.role as SyncAuthRole) || selectedRole;
+        role = (json.role as SyncAuthRole) || 'owner';
         firebaseProof = String(json.firebaseProof);
         issuedAtMs = Number(json.issuedAtMs || issuedAtMs);
         expiresAtMs = Number(json.expiresAtMs || expiresAtMs);
@@ -123,7 +88,7 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) 
       return;
     }
 
-    // Store Bearer token & Firebase proof strictly in JS memory (never localStorage/sessionStorage)
+    // Store Bearer token & proof strictly in JS memory (never localStorage/sessionStorage)
     try {
       localStorage.removeItem('topstore_auth_session');
       sessionStorage.removeItem('topstore_session_auth');
@@ -131,12 +96,11 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) 
       // ignore storage errors
     }
 
-    const ownerEmail =
-      currentUser?.email && isApprovedOwnerEmail(currentUser.email)
-        ? currentUser.email.trim().toLowerCase()
-        : APPROVED_OWNER_EMAIL;
-    const ownerAccountKey = ownerEmail === APPROVED_OWNER_EMAIL ? 'admin_1' : 'admin_2';
-    const ownerAccountName = `مالك المتجر (${ownerEmail})`;
+    const hasVerifiedOwnerAlready =
+      Boolean(currentUser) &&
+      !currentUser?.isAnonymous &&
+      isApprovedOwnerEmail(currentUser?.email) &&
+      currentUser?.emailVerified === true;
 
     setAuthSession({
       token,
@@ -144,22 +108,16 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) 
       firebaseProof,
       issuedAtMs,
       expiresAtMs,
-      accountKey: ownerAccountKey,
-      accountName: ownerAccountName,
-      identifier: ownerEmail
+      accountKey: 'admin_1',
+      accountName: 'مالك المتجر',
+      ...(hasVerifiedOwnerAlready && currentUser?.email
+        ? { identifier: currentUser.email.trim().toLowerCase() }
+        : {})
     });
 
-    // Establish verified Firebase owner Auth & store_sessions/{uid} gate before unlocking
-    const cloudConnected = await connectCloudWithPasswordSession(firebaseProof, 'owner', trimmed);
-
-    if (!cloudConnected) {
-      setIsSubmitting(false);
-      setErrorMsg((prev) =>
-        prev ||
-        authError ||
-        `يرجى ربط الحساب المعتمد (${APPROVED_OWNER_EMAIL}) عبر زر Google أعلاه لإتمام الاتصال بقاعدة البيانات السحابية.`
-      );
-      return;
+    // Optional silent background sync ONLY if a verified Google session already exists (never opens any popup or blocks login)
+    if (hasVerifiedOwnerAlready) {
+      void connectCloudWithPasswordSession(firebaseProof, role);
     }
 
     setIsSubmitting(false);
@@ -199,85 +157,22 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) 
               </div>
               <div className="text-right min-w-0">
                 <div className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
-                  <span>تزامن سحابي فوري موحد</span>
+                  <span>دخول مباشر بكلمة المرور فقط</span>
                   <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
                 </div>
                 <p className="text-[11px] text-slate-500 truncate">
-                  Cloud Firestore هو المصدر الرئيسي لكافة الأجهزة
+                  لا يتطلب أي حساب خارجي أو خطوات إضافية
                 </p>
               </div>
             </div>
             <PWAInstallButton />
           </div>
 
-          {/* Approved Owner Cloud Account Status */}
-          <div
-            className={`p-3 rounded-2xl border flex items-center justify-between gap-2.5 ${
-              isOwnerGoogleVerified
-                ? 'bg-emerald-50/90 border-emerald-200'
-                : 'bg-slate-50 border-slate-200'
-            }`}
-          >
-            <div className="flex items-center gap-2.5 min-w-0">
-              <div
-                className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${
-                  isOwnerGoogleVerified
-                    ? 'bg-emerald-100 text-emerald-700'
-                    : 'bg-amber-100 text-amber-700'
-                }`}
-              >
-                {isOwnerGoogleVerified ? (
-                  <CheckCircle2 className="w-4 h-4" />
-                ) : (
-                  <Mail className="w-4 h-4" />
-                )}
-              </div>
-              <div className="min-w-0">
-                <div className="text-[11px] font-bold text-slate-800">
-                  {isOwnerGoogleVerified ? 'الحساب المعتمد متصل' : 'الحساب المعتمد للدخول الحصري'}
-                </div>
-                <div className="text-[11px] font-mono text-slate-600 truncate" dir="ltr">
-                  {isOwnerGoogleVerified ? currentUser?.email : APPROVED_OWNER_EMAIL}
-                </div>
-              </div>
-            </div>
-
-            {!isOwnerGoogleVerified && (
-              <button
-                type="button"
-                onClick={() => void handleLinkGoogleOwner()}
-                disabled={isLinkingGoogle || isSubmitting}
-                className="shrink-0 px-3 py-1.5 rounded-xl bg-white hover:bg-amber-50 border border-amber-300 text-amber-900 text-[11px] font-bold shadow-2xs transition-colors cursor-pointer disabled:opacity-60"
-              >
-                {isLinkingGoogle ? 'جارٍ الربط...' : 'ربط Google'}
-              </button>
-            )}
-          </div>
-
           <form onSubmit={handleSubmit} autoComplete="off" className="space-y-4">
             <div className="space-y-1.5">
               <label className="text-xs font-bold text-slate-700 flex items-center justify-between">
-                <span>دور المستخدم / الصلاحية</span>
-                <span className="text-[11px] text-slate-400 font-normal">دخول حصري للمالك</span>
-              </label>
-              <div className="relative">
-                <div className="absolute right-3.5 top-3 text-amber-600">
-                  <UserCheck className="w-4 h-4" />
-                </div>
-                <select
-                  value={selectedRole}
-                  onChange={(e) => setSelectedRole(e.target.value as SyncAuthRole)}
-                  className="w-full pr-10 pl-4 py-2.5 text-xs font-bold rounded-xl border border-slate-200 bg-slate-50/50 focus:bg-white focus:border-amber-500 text-slate-800"
-                >
-                  <option value="owner">المالك / المدير العام (صلاحية كاملة)</option>
-                </select>
-              </div>
-            </div>
-
-            <div className="space-y-1.5">
-              <label className="text-xs font-bold text-slate-700 flex items-center justify-between">
                 <span>كلمة مرور النظام</span>
-                <span className="text-[11px] text-slate-400 font-normal">يتم التحقق عبر الخادم المشفر</span>
+                <span className="text-[11px] text-slate-400 font-normal">تحقق مشفر عبر الخادم</span>
               </label>
 
               <div className="relative">
@@ -290,6 +185,7 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) 
                   name="topstore-unlock-passcode"
                   dir="ltr"
                   required
+                  autoFocus
                   autoCapitalize="none"
                   autoCorrect="off"
                   spellCheck={false}
@@ -328,9 +224,9 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) 
             <div className="p-3 bg-amber-50/70 border border-amber-200/60 rounded-xl flex items-start gap-2.5 text-xs text-amber-950">
               <Lock className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
               <div className="leading-relaxed">
-                <span className="font-bold block text-slate-800">حماية وتفويض سحابي حصري</span>
+                <span className="font-bold block text-slate-800">حماية كاملة بدون تعقيد</span>
                 <span className="text-[11px] text-slate-600">
-                  الدخول مقصور على الحساب المعتمد ({APPROVED_OWNER_EMAIL}) مع التحقق من كلمة المرور على الخادم بدون تخزين أي كلمات مرور في المتصفح.
+                  يتم التحقق من كلمة المرور على الخادم المشفر فقط مع حفظ بياناتك وتزامنها تلقائياً عند الدخول.
                 </span>
               </div>
             </div>
@@ -343,12 +239,12 @@ export const SystemLockScreen: React.FC<SystemLockScreenProps> = ({ onUnlock }) 
               {isSubmitting ? (
                 <>
                   <RefreshCw className="w-4 h-4 animate-spin" />
-                  <span>جارٍ التحقق السحابي والمزامنة...</span>
+                  <span>جارٍ التحقق وفتح النظام...</span>
                 </>
               ) : (
                 <>
                   <ShieldCheck className="w-4 h-4" />
-                  <span>دخول النظام ومزامنة أحدث البيانات</span>
+                  <span>دخول النظام</span>
                 </>
               )}
             </button>
